@@ -42,8 +42,12 @@ static constexpr UInt32 kBodyTexHookAddr   = 0x0052D4C9;   // Blockhead body tex
 static constexpr UInt32 kBodyModelAHook    = 0x0047ABFA;   // Blockhead body model hook A
 static constexpr UInt32 kBodyModelBHook    = 0x00523934;   // Blockhead body model hook B
 static constexpr UInt32 kBodyEGTHookAddr   = 0x0052D612;   // Blockhead body EGT hook
-static constexpr UInt32 kBodyModelGetFn    = 0x0052BE80;   // TESRace_GetBodyModel (original getter)
-static constexpr UInt32 kHeadFaceGenFn     = 0x0052CD50;   // TESRace_BuildFaceGenRenderState
+static constexpr UInt32 kBodyModelGetFn    = 0x0052BE80;   // TESRace::GetPartModel(SEX, BIPED_OBJECT)
+static constexpr UInt32 kHeadFaceGenFn     = 0x0052CD50;   // TESRace::GetFaceGenData (retn 8)
+static constexpr UInt32 kTESModelCtor      = 0x0046D7E0;   // TESModel::TESModel
+static constexpr UInt32 kTESModelDtor      = 0x0046D850;   // TESModel::~TESModel
+static constexpr UInt32 kTESTextureCtor    = 0x0046FFD0;   // TESTexture::TESTexture
+static constexpr UInt32 kTESTextureDtor    = 0x00470040;   // TESTexture::~TESTexture
 
 // ------------------------------------------------------------
 //  Game data structures (mirrors Blockhead's layouts)
@@ -71,22 +75,22 @@ STATIC_ASSERT(sizeof(BodyPartData) == 0x10);
 STATIC_ASSERT(offsetof(ActorBodyModelData, bodyParts) == 0x4C);
 STATIC_ASSERT(offsetof(ActorBodyModelData, parentRef) == 0x150);
 
-// FaceGenRenderState (partial - only fields we touch). The game builds this
-// at 0x52CD50. The component arrays are FaceGenPointerArray (NiTArray-like),
-// not raw TESModel**/count pairs. Offsets verified against the OctoberPass
-// export (FaceGenRenderState: headModels 0x74, headTextures 0x84,
-// raceFaceTextureData 0xB8, raceFaceTintData 0xBC).
+// FaceGenHeadParameters - the struct the game fills in at 0x52CD50
+// (TESRace::GetFaceGenData(TESNPC*, FaceGenHeadParameters&), retn 8).
+// Layout cross-checked against Blockhead's BlockheadInternals.h and the
+// tes4decomp-public PDB dump. The component arrays are Gamebryo NiTArray,
+// NOT a raw T**/count pair: the object starts with its vtable pointer.
 struct FaceGenPointerArray
 {
-	void*	vtable;			// 00
-	void**	data;			// 04
-	UInt16	capacity;		// 08
-	UInt16	firstFree;		// 0A
-	UInt16	objectCount;	// 0C
-	UInt16	growSize;		// 0E
+	void*	vtable;				// 00
+	void**	data;				// 04
+	UInt16	capacity;			// 08  allocated slots
+	UInt16	firstFreeEntry;		// 0A  next insertion index == used count
+	UInt16	numObjs;			// 0C  non-null entries
+	UInt16	growSize;			// 0E
 };
 
-struct FaceGenRenderState
+struct FaceGenHeadParameters
 {
 	enum
 	{
@@ -102,22 +106,25 @@ struct FaceGenRenderState
 		kFaceGenData__END = 9,
 	};
 
-	UInt8				pad00[0x74];			// 00
-	FaceGenPointerArray	models;				// 74  headModels
-	FaceGenPointerArray	textures;			// 84  headTextures
-	FaceGenPointerArray	nodeNames;			// 94
-	FaceGenPointerArray	textureOverrides;	// A4
-	UInt8				useTextureOverrides;	// B4
+	UInt8				pad00[0x74];		// 00  FaceGenData + hair/eyes/sex
+	FaceGenPointerArray	models;				// 74  TESModel*
+	FaceGenPointerArray	textures;			// 84  TESTexture*
+	FaceGenPointerArray	nodeNames;			// 94  const char*
+	FaceGenPointerArray	sourceTextures;		// A4  NiPointer<NiTexture>
+	UInt8				useFaceGenTexturing;	// B4
 	UInt8				padB5[3];			// B5
-	void*				raceFaceTextureData;	// B8
-	void*				raceFaceTintData;		// BC
-	UInt32				renderFlags;		// C0
+	TESModel*			eyeLeft;			// B8  used instead of models[7]
+	TESModel*			eyeRight;			// BC  used instead of models[8]
+	SInt32				unkC0;				// C0  init to -1
 };
+STATIC_ASSERT(sizeof(TESModel) == 0x18);
+STATIC_ASSERT(offsetof(TESModel, nifPath) == 0x04);
 STATIC_ASSERT(sizeof(FaceGenPointerArray) == 0x10);
-STATIC_ASSERT(offsetof(FaceGenRenderState, models) == 0x74);
-STATIC_ASSERT(offsetof(FaceGenRenderState, textures) == 0x84);
-STATIC_ASSERT(offsetof(FaceGenRenderState, raceFaceTextureData) == 0xB8);
-STATIC_ASSERT(offsetof(FaceGenRenderState, raceFaceTintData) == 0xBC);
+STATIC_ASSERT(offsetof(FaceGenHeadParameters, models) == 0x74);
+STATIC_ASSERT(offsetof(FaceGenHeadParameters, textures) == 0x84);
+STATIC_ASSERT(offsetof(FaceGenHeadParameters, eyeLeft) == 0xB8);
+STATIC_ASSERT(offsetof(FaceGenHeadParameters, eyeRight) == 0xBC);
+STATIC_ASSERT(sizeof(FaceGenHeadParameters) == 0xC4);
 
 static const char* kHeadComponentNames[] = { "Head","EarsMale","EarsFemale","Mouth","TeethLower","TeethUpper","Tongue","EyesLeft","EyesRight" };
 
@@ -250,7 +257,7 @@ static bool PatchJumpN(UInt32 addr, void* target, UInt32 copyLen)
 static void __cdecl  BBSBodyTextureHandler(TESRace* Race, UInt8 BodyPart, TESNPC* NPC, BSStringT* OutTexPath, const char* Format, const char* OrgTexPath);
 static TESModel* __stdcall BBSBodyModelHandler(TESNPC* NPC, TESRace* Race, UInt32 Gender, UInt32 BodyPart);
 static TESModel* __stdcall BBSBodyEGTHandler(TESNPC* NPC, UInt32 BodyPart, TESModel* Original);
-static void __stdcall DoHeadFaceGen(TESRace* Race, TESNPC* NPC, FaceGenRenderState* Params);
+static void __stdcall DoHeadFaceGen(TESRace* Race, TESNPC* NPC, FaceGenHeadParameters* Params);
 
 __declspec(naked) void BodyTextureHook()
 {
@@ -461,13 +468,43 @@ namespace EquipSuffix
 			return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
 		}
 
+		// Allocate a TESModel/TESTexture through the game's own constructor.
+		// memcpy'ing a live object (the old code) copies part-specific fields
+		// and leaks the BSString buffer, because the destructor never runs.
+		static TESModel* NewModel(void)
+		{
+			TESModel* m = (TESModel*)FormHeap_Allocate(sizeof(TESModel));
+			if (!m) return nullptr;
+			ThisStdCall(kTESModelCtor, m);
+			return m;
+		}
+
+		static void DeleteModel(TESModel* m)
+		{
+			if (!m) return;
+			ThisStdCall(kTESModelDtor, m);
+			FormHeap_Free(m);
+		}
+
+		static TESTexture* NewTexture(void)
+		{
+			TESTexture* t = (TESTexture*)FormHeap_Allocate(sizeof(TESTexture));
+			if (!t) return nullptr;
+			ThisStdCall(kTESTextureCtor, t);
+			return t;
+		}
+
+		static void DeleteTexture(TESTexture* t)
+		{
+			if (!t) return;
+			ThisStdCall(kTESTextureDtor, t);
+			FormHeap_Free(t);
+		}
+
 		static void FreeCachedModels()
 		{
 			for (auto& [key, model] : s_ModelCache)
-			{
-				if (model)
-					FormHeap_Free(model);
-			}
+				DeleteModel(model);
 			s_ModelCache.clear();
 		}
 
@@ -897,11 +934,8 @@ namespace EquipSuffix
 			}
 			else
 			{
-				ovModel = (TESModel*)FormHeap_Allocate(sizeof(TESModel));
-				memcpy(ovModel, Model, sizeof(TESModel));
-				ovModel->nifPath.m_data = nullptr;
-				ovModel->nifPath.m_dataLen = 0;
-				ovModel->nifPath.m_bufLen = 0;
+				ovModel = NewModel();
+				if (!ovModel) return false;
 				if (!overrideRel.empty())
 					ovModel->nifPath.Set(overrideRel.c_str());
 				s_ModelCache[key] = ovModel;
@@ -1397,25 +1431,21 @@ using namespace EquipSuffix;
 			if (it != s_ModelCache.end())
 				return it->second;
 
-			TESModel* ov = (TESModel*)FormHeap_Allocate(sizeof(TESModel));
-			memcpy(ov, src, sizeof(TESModel));
-			ov->nifPath.m_data = nullptr;
-			ov->nifPath.m_dataLen = 0;
-			ov->nifPath.m_bufLen = 0;
+			TESModel* ov = NewModel();
+			if (!ov) return nullptr;
 			if (!overrideRel.empty())
 				ov->nifPath.Set(overrideRel.c_str());
 			s_ModelCache[key] = ov;
 			return ov;
 		}
 
-		// Fresh clones for head facegen overrides - NOT cached (Blockhead's dtors free them).
+		// Fresh clones for head facegen overrides - NOT cached. The facegen
+		// parameter object's destructor releases them (Blockhead hooks that
+		// destructor and calls the TESModel destructor on every entry).
 		static TESModel* CloneModelWithPath(TESModel* src, const char* path)
 		{
-			TESModel* m = (TESModel*)FormHeap_Allocate(sizeof(TESModel));
-			memcpy(m, src, sizeof(TESModel));
-			m->nifPath.m_data = nullptr;
-			m->nifPath.m_dataLen = 0;
-			m->nifPath.m_bufLen = 0;
+			TESModel* m = NewModel();
+			if (!m) return nullptr;
 			if (path && path[0])
 				m->nifPath.Set(path);
 			return m;
@@ -1423,11 +1453,8 @@ using namespace EquipSuffix;
 
 		static TESTexture* CloneTextureWithPath(TESTexture* src, const char* path)
 		{
-			TESTexture* t = (TESTexture*)FormHeap_Allocate(sizeof(TESTexture));
-			memcpy(t, src, sizeof(TESTexture));
-			t->ddsPath.m_data = nullptr;
-			t->ddsPath.m_dataLen = 0;
-			t->ddsPath.m_bufLen = 0;
+			TESTexture* t = NewTexture();
+			if (!t) return nullptr;
 			if (path && path[0])
 				t->ddsPath.Set(path);
 			return t;
@@ -1437,7 +1464,7 @@ using namespace EquipSuffix;
 		//  Head facegen overrides
 		// ============================================================
 
-		static void ApplyHeadOverrides(TESRace* Race, TESNPC* NPC, FaceGenRenderState* Params)
+		static void ApplyHeadOverrides(TESRace* Race, TESNPC* NPC, FaceGenHeadParameters* Params)
 		{
 			std::string cat = ResolveCategorySuffix(nullptr, NPC);
 			const char* catPtr = cat.empty() ? nullptr : cat.c_str();
@@ -1446,9 +1473,10 @@ using namespace EquipSuffix;
 
 			// Bounds-harden the facegen component arrays: only touch components
 			// the game actually filled, and never beyond kFaceGenData__END.
-			// firstFree is the next insertion index (the game fills 0..8).
-			UInt32 modelCount = Params->models.firstFree;
-			UInt32 textureCount = Params->textures.firstFree;
+			// firstFreeEntry is the next insertion index (the game fills 0..8);
+			// this is the same bound CreateFaceGenHead uses.
+			UInt32 modelCount = Params->models.firstFreeEntry;
+			UInt32 textureCount = Params->textures.firstFreeEntry;
 			if (modelCount > 9) modelCount = 9;
 			if (textureCount > 9) textureCount = 9;
 
@@ -1471,6 +1499,13 @@ using namespace EquipSuffix;
 						if (nm)
 						{
 							modelData[i] = nm;
+							// The renderer attaches eyes from these two pointers,
+							// not from models[7]/models[8] (CreateFaceGenHead skips
+							// parts 7 and 8). Blockhead does the same swap.
+							if (i == FaceGenHeadParameters::kFaceGenData_EyesLeft)
+								Params->eyeLeft = nm;
+							else if (i == FaceGenHeadParameters::kFaceGenData_EyesRight)
+								Params->eyeRight = nm;
 							Log("[Head] model[%u] %s -> %s", i, comp, ovr.c_str());
 						}
 					}
@@ -1481,8 +1516,8 @@ using namespace EquipSuffix;
 			for (UInt32 i = 0; i < textureCount; i++)
 			{
 				const char* comp = kHeadComponentNames[i];
-				if (i == FaceGenRenderState::kFaceGenData_EyesLeft ||
-					i == FaceGenRenderState::kFaceGenData_EyesRight)
+				if (i == FaceGenHeadParameters::kFaceGenData_EyesLeft ||
+					i == FaceGenHeadParameters::kFaceGenData_EyesRight)
 					continue;
 
 				if (!textureData || !textureData[i]) continue;
@@ -1630,11 +1665,11 @@ using namespace EquipSuffix;
 		//  Entry-detour handlers
 		// ============================================================
 
-		static void __stdcall DoHeadFaceGen(TESRace* Race, TESNPC* NPC, FaceGenRenderState* Params)
+		static void __stdcall DoHeadFaceGen(TESRace* Race, TESNPC* NPC, FaceGenHeadParameters* Params)
 		{
 			if (g_HeadFaceGenTrampoline)
 			{
-				typedef void (__fastcall *OrigFn)(TESRace*, void*, TESNPC*, FaceGenRenderState*);
+				typedef void (__fastcall *OrigFn)(TESRace*, void*, TESNPC*, FaceGenHeadParameters*);
 				((OrigFn)g_HeadFaceGenTrampoline)(Race, nullptr, NPC, Params);
 			}
 

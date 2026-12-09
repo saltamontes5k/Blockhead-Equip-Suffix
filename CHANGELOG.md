@@ -2,19 +2,42 @@
 
 ## [Unreleased]
 
+### Fixed (verified against Blockhead source and the tes4decomp-public PDB dump)
+- **Eye overrides restored** — `+0xB8/+0xBC` are `TESModel* eyeLeft/eyeRight`,
+  not race texture/tint pointers. `BSFaceGenManager::AttachEyesToHead` renders
+  the eyes from these two pointers and `CreateFaceGenHead` skips parts 7/8,
+  so the assignments are required. The earlier "race tint" change was wrong
+  and has been reverted; the struct now matches Blockhead's
+  `FaceGenHeadParameters` field for field (`STATIC_ASSERT` on 0xC4 and on
+  every offset).
+- **TESModel/TESTexture clones** — allocate through the game constructors
+  (`0x46D7E0` / `0x46FFD0`) and release through the destructors
+  (`0x46D850` / `0x470040`) instead of `memcpy`ing a live object. Fixes the
+  leaked `BSStringT` path buffer and the copied part-specific fields.
+- **Version-address confusion** — `0x4E6AA0` seen next to `0x52CD50` in
+  Blockhead's data is its editor-build address pair, not a competing hook.
+  Blockhead installs the facegen detour with `WriteCall` at call sites and
+  never patches `0x52CD50`'s entry, so this plugin's entry trampoline does
+  not collide with it.
+
+### Verified
+- `ActorBodyModelData` (0x154, bodyParts 0x4C, parentRef 0x150) now matches
+  Blockhead's definition exactly — the previous "unverified" note is settled.
+- Body model hook arguments: `[esp+0x14]` is the caller's EDI, which is
+  `TESNPC::InitParts`' `this` (single caller), so the NPC argument is
+  correct. Hook B passes `edi` = `this` of `TESNPC::BuildDefaultModelList`.
+- The EGT stub's `cmp esi, 0` is equivalent to the vanilla `cmp esi, ebx`
+  (`ebx` is zeroed at function entry) — Blockhead's stub uses the same form.
+
 ## [0.1.0-alpha] - 2026-11-26 — Clause Edition
 
 First alpha of the native clause engine. The shipped example INI now carries
 commented `[EquipRules]` clause examples while keeping all groups opt-in.
 
 ### Fixed
-- **Facegen head overrides** — read `FaceGenRenderState::headModels` /
-  `headTextures` as `FaceGenPointerArray` (vtable/data/capacity/firstFree)
+- **Facegen head overrides** — read `FaceGenHeadParameters::models` / `textures` as NiTArray (vtable/data/capacity/firstFreeEntry)
   instead of treating the vtable as a `TESModel**` array. This was the root
   cause of the corrupt head path.
-- **Race tint overwrite** — removed the `eyeLeft`/`eyeRight` writes at
-  `+0xB8/+0xBC`; those fields are `raceFaceTextureData` /
-  `raceFaceTintData`, not eye models.
 - **`gst:` float comparisons** — parse the right-hand side with `strtod()`
   and compare floats with an epsilon; fractional values such as `0.5` now
   work instead of truncating to `0`.
