@@ -362,8 +362,10 @@ namespace EquipSuffix
 		{
 			enum Type { kType_NPC, kType_Race, kType_Faction, kType_Class,
 						kType_InvCount, kType_Worldspace, kType_Cell, kType_QuestStage, kType_Weather,
-						kType_GMST, kType_QuestVar };
+						kType_GMST, kType_QuestVar, kType_Lovers };
 			enum Op { kOp_EQ, kOp_NE, kOp_LT, kOp_LE, kOp_GT, kOp_GE };
+			enum LoversKind { kLovers_Scene, kLovers_Role, kLovers_Pos, kLovers_Stage, kLovers_Group };
+			enum LoversRole { kLoversRole_Off = 1, kLoversRole_Def = 2 };
 
 			Type		type;
 			UInt32		formID;
@@ -373,8 +375,11 @@ namespace EquipSuffix
 			double		fnum;      // gst: float comparison value
 			UInt32		varIndex;
 			bool		byName;
+			UInt8		loversKind; // kLovers_*
+			UInt8		loversRole; // kLoversRole_*
 
-			RuleClause() : type(kType_NPC), formID(0), op(kOp_EQ), num(0), fnum(0.0), varIndex(0), byName(false) {}
+			RuleClause() : type(kType_NPC), formID(0), op(kOp_EQ), num(0), fnum(0.0), varIndex(0), byName(false),
+				loversKind(kLovers_Scene), loversRole(0) {}
 		};
 
 		struct EquipRule
@@ -403,6 +408,7 @@ namespace EquipSuffix
 
 		static FILE*	s_LogFile = nullptr;
 		static bool		s_LogEnabled = true;
+		static bool		s_DebugMisses = false;	// [Settings] DebugMisses
 		static int		s_LogIndent = 0;
 		static int		s_LogFlushCounter = 0;
 		static char		s_IndentBuf[64] = {};
@@ -660,6 +666,46 @@ namespace EquipSuffix
 				Lowercase(out.strParam);
 				return !out.strParam.empty();
 			}
+			if (type == "lovers")
+			{
+				// lovers:scene
+				// lovers:role:off|def
+				// lovers:pos|stage|group:<op>:<n>
+				if (toks.size() < 2) return false;
+				std::string sub = toks[1];
+				Trim(sub);
+				Lowercase(sub);
+
+				out.type = RuleClause::kType_Lovers;
+
+				if (sub == "scene")
+				{
+					out.loversKind = RuleClause::kLovers_Scene;
+					return true;
+				}
+				if (sub == "role")
+				{
+					if (toks.size() < 3) return false;
+					std::string role = toks[2];
+					Trim(role);
+					Lowercase(role);
+					out.loversKind = RuleClause::kLovers_Role;
+					if (role == "off") { out.loversRole = RuleClause::kLoversRole_Off; return true; }
+					if (role == "def") { out.loversRole = RuleClause::kLoversRole_Def; return true; }
+					return false;
+				}
+				if (sub == "pos" || sub == "stage" || sub == "group")
+				{
+					if (toks.size() < 4) return false;
+					out.loversKind = (sub == "pos") ? RuleClause::kLovers_Pos
+						: (sub == "stage") ? RuleClause::kLovers_Stage
+						: RuleClause::kLovers_Group;
+					if (!ParseOp(toks[2], out.op)) return false;
+					out.num = (SInt32)strtol(toks[3].c_str(), nullptr, 10);
+					return true;
+				}
+				return false;
+			}
 			return false;
 		}
 
@@ -749,6 +795,116 @@ namespace EquipSuffix
 				total += count;
 			}
 			return total;
+		}
+
+		// ---- Lovers framework state ----
+		// "Lovers with PK.esm" exposes the whole series' scene state. Every
+		// participant carries marker clothing whose *inventory count* is the
+		// value (xLoversCmnSetItemCount sets it absolutely); the quest carries
+		// the same numbers as variables. Low 24 bits, so load order is free.
+		static constexpr UInt32 kLoversQuestID    = 0x0015AC;	// xLoversQuest
+		static constexpr UInt32 kLoversIdentifier = 0x00080C;	// xLoversPkrIdentifier
+		static constexpr UInt32 kLoversOff        = 0x03BFCF;	// xLoversOff
+		static constexpr UInt32 kLoversDef        = 0x03D454;	// xLoversDef
+		static constexpr UInt32 kLoversSPosM      = 0x002A2D;	// xLoversSPosM
+		static constexpr UInt32 kLoversStageM     = 0x002A2E;	// xLoversStageM
+		static constexpr UInt32 kLoversSPosGroupM = 0x000812;	// xLoversPkrSPosGroupM
+
+		static TESQuest* GetLoversQuest(void)
+		{
+			static SInt32 s_modIndex = -1;	// -1 unknown, -2 not loaded
+			if (!g_dataHandler || !*g_dataHandler) return nullptr;
+
+			if (s_modIndex == -1)
+			{
+				s_modIndex = -2;
+				for (UInt32 i = 0; i < 0xFF; i++)
+				{
+					ModEntry::Data* m = (*g_dataHandler)->modsByID[i];
+					if (m && m->name[0] && !_stricmp(m->name, "Lovers with PK.esm"))
+					{
+						s_modIndex = (SInt32)i;
+						break;
+					}
+				}
+			}
+			if (s_modIndex < 0) return nullptr;
+
+			TESForm* form = LookupFormByID(((UInt32)s_modIndex << 24) | kLoversQuestID);
+			if (!form || form->typeID != kFormType_Quest) return nullptr;
+			return (TESQuest*)form;
+		}
+
+		// Probed once, on first use. Everything Lovers-specific - clause
+		// evaluation, the marker-item skip, the state readout - is inert until
+		// this returns true, so an install without the framework runs none of it.
+		static bool LoversAvailable(void)
+		{
+			static SInt32 s_state = -1;		// -1 unknown, 0 absent, 1 present
+			if (s_state < 0)
+			{
+				s_state = GetLoversQuest() ? 1 : 0;
+				if (s_state)
+					Log("[Lovers] framework detected");
+			}
+			return s_state == 1;
+		}
+
+		// Variable names are looked up case-insensitively by walking the
+		// compiled script's variable list, so we don't depend on the game's
+		// own (case sensitive) name lookup or on declaration order.
+		static UInt32 FindScriptVar(Script* script, const char* name)
+		{
+			if (!script || !name) return 0xFFFFFFFF;
+			for (Script::VarInfoEntry* e = &script->varList; e; e = e->next)
+			{
+				if (e->data && e->data->name.m_data && !_stricmp(e->data->name.m_data, name))
+					return e->data->idx;
+			}
+			return 0xFFFFFFFF;
+		}
+
+		// A ref-typed script variable stores the form ID, not a pointer
+		// (xOBSE FunctionScripts: *((UInt32*)&var->data) = form->refID), so it
+		// is resolved through the form table and is safe to dereference.
+		static TESObjectREFR* GetLoversRefVar(const char* name)
+		{
+			TESQuest* quest = GetLoversQuest();
+			if (!quest || !quest->scriptable.script) return nullptr;
+
+			UInt32 idx = FindScriptVar(quest->scriptable.script, name);
+			if (idx == 0xFFFFFFFF) return nullptr;
+
+			ScriptEventList* el = EventListFromForm(quest);
+			if (!el) return nullptr;
+
+			ScriptEventList::Var* v = el->GetVariable(idx);
+			if (!v) return nullptr;
+
+			UInt32 formID = *((UInt32*)&v->data);
+			if (!formID) return nullptr;
+
+			TESForm* form = LookupFormByID(formID);
+			if (!form || !form->IsReference()) return nullptr;
+			return (TESObjectREFR*)form;
+		}
+
+		static bool GetLoversVar(const char* name, SInt32& out)
+		{
+			TESQuest* quest = GetLoversQuest();
+			if (!quest || !quest->scriptable.script) return false;
+
+			UInt32 idx = FindScriptVar(quest->scriptable.script, name);
+			if (idx == 0xFFFFFFFF) return false;
+
+			ScriptEventList* el = EventListFromForm(quest);
+			if (!el) return false;
+
+			ScriptEventList::Var* v = el->GetVariable(idx);
+			if (!v) return false;
+
+			out = (SInt32)v->data;
+			return true;
 		}
 
 		static SInt32 GetQuestCurrentStage(UInt32 questFormID)
@@ -858,6 +1014,105 @@ namespace EquipSuffix
 
 			case RuleClause::kType_QuestVar:
 				return CompareNum(GetQuestVariableValue(c.formID, c.strParam, c.varIndex, c.byName), c.op, c.num);
+
+			case RuleClause::kType_Lovers:
+			{
+				// Inert unless the framework is actually loaded, so the marker
+				// ids can never collide with an unrelated mod's items.
+				if (!LoversAvailable()) return false;
+
+				// Equipment path: we have the actor, so read its own markers.
+				// Body/head path: no reference is available, so fall back to the
+				// quest state, which is shared by both participants anyway.
+				if (Ref)
+				{
+					const SInt32 pos   = CountInventoryItem(Ref, kLoversSPosM);
+					const SInt32 group = CountInventoryItem(Ref, kLoversSPosGroupM);
+					const SInt32 stage = CountInventoryItem(Ref, kLoversStageM);
+					const bool isOff   = CountInventoryItem(Ref, kLoversOff) > 0;
+					const bool isDef   = CountInventoryItem(Ref, kLoversDef) > 0;
+
+					// Author-facing readout: one line per actor per state change,
+					// so rule numbers can be read straight out of the log.
+					static UInt32 s_logRef = 0;
+					static SInt32 s_logPos = -1;
+					static SInt32 s_logStage = -1;
+					if (Ref->refID != s_logRef || pos != s_logPos || stage != s_logStage)
+					{
+						s_logRef = Ref->refID;
+						s_logPos = pos;
+						s_logStage = stage;
+						Log("[Lovers] %08X role=%s pos=%d group=%d stage=%d%s",
+							Ref->refID, isOff ? "off" : (isDef ? "def" : "none"),
+							pos, group, stage,
+							CountInventoryItem(Ref, kLoversIdentifier) > 0 ? "" : " (not in a scene)");
+					}
+
+					switch (c.loversKind)
+					{
+					case RuleClause::kLovers_Scene:
+						return CountInventoryItem(Ref, kLoversIdentifier) > 0;
+					case RuleClause::kLovers_Role:
+						return (c.loversRole == RuleClause::kLoversRole_Off) ? isOff : isDef;
+					case RuleClause::kLovers_Pos:
+						return CompareNum(pos, c.op, c.num);
+					case RuleClause::kLovers_Stage:
+						return CompareNum(stage, c.op, c.num);
+					case RuleClause::kLovers_Group:
+						return CompareNum(group, c.op, c.num);
+					default:
+						return false;
+					}
+				}
+
+				// No actor reference (body/head handlers). Resolve the actor the
+				// long way round: the quest holds both participants as refs, and a
+				// ref variable stores the form ID, so we can find out whether the
+				// NPC being processed is one of them and read its own markers.
+				TESObjectREFR* off = GetLoversRefVar("offence");
+				TESObjectREFR* def = GetLoversRefVar("deffence");
+
+				const bool isOff = off && off->baseForm == (TESForm*)NPC;
+				const bool isDef = def && def->baseForm == (TESForm*)NPC;
+
+				if (isOff || isDef)
+				{
+					TESObjectREFR* actor = isOff ? off : def;
+					const SInt32 pos   = CountInventoryItem(actor, kLoversSPosM);
+					const SInt32 group = CountInventoryItem(actor, kLoversSPosGroupM);
+					const SInt32 stage = CountInventoryItem(actor, kLoversStageM);
+
+					switch (c.loversKind)
+					{
+					case RuleClause::kLovers_Scene:
+						return CountInventoryItem(actor, kLoversIdentifier) > 0;
+					case RuleClause::kLovers_Role:
+						return (c.loversRole == RuleClause::kLoversRole_Off) ? isOff : isDef;
+					case RuleClause::kLovers_Pos:
+						return CompareNum(pos, c.op, c.num);
+					case RuleClause::kLovers_Stage:
+						return CompareNum(stage, c.op, c.num);
+					case RuleClause::kLovers_Group:
+						return CompareNum(group, c.op, c.num);
+					default:
+						return false;
+					}
+				}
+
+				// Participants unknown: keep the shared quest value for the two
+				// clauses that mean anything without an actor.
+				SInt32 pos = 0;
+				if (!GetLoversVar("spos", pos)) return false;
+				switch (c.loversKind)
+				{
+				case RuleClause::kLovers_Scene:
+					return pos > 0;
+				case RuleClause::kLovers_Pos:
+					return CompareNum(pos, c.op, c.num);
+				default:
+					return false;
+				}
+			}
 			}
 			return false;
 		}
@@ -1106,6 +1361,14 @@ namespace EquipSuffix
 				s_LogEnabled = (end != sbuf && val != 0);
 			}
 
+			// Verbose body/head miss logging - authoring aid, off by default.
+			if (GetPrivateProfileStringA("Settings", "DebugMisses", "0", sbuf, sizeof(sbuf), kINIPath))
+			{
+				char* end = nullptr;
+				long val = strtol(sbuf, &end, 10);
+				s_DebugMisses = (end != sbuf && val != 0);
+			}
+
 			// ---- [HeadOverride] ----
 			if (GetPrivateProfileStringA("HeadOverride", "Enabled", "0", sbuf, sizeof(sbuf), kINIPath))
 			{
@@ -1126,7 +1389,7 @@ namespace EquipSuffix
 			}
 
 			Log("========================================");
-			Log(" BlockheadEquipSuffix 1.0 initialising");
+			Log(" BlockheadEquipSuffix 0.1-alpha initialising");
 			Log("========================================");
 
 			char buffer[8192] = {};
@@ -1412,7 +1675,7 @@ namespace EquipSuffix
 
 			if (s_LogFile)
 			{
-				Log("BlockheadEquipSuffix 1.0 shutting down.");
+				Log("BlockheadEquipSuffix 0.1-alpha shutting down.");
 				fclose(s_LogFile);
 				s_LogFile = nullptr;
 			}
@@ -1598,6 +1861,15 @@ using namespace EquipSuffix;
 					Log("[BodyTex] part %d %s -> %s", BodyPart, comp, full.c_str());
 					return;
 				}
+
+				else if (s_DebugMisses)
+				{
+					static std::unordered_set<std::string> s_missed;
+					std::string key = std::string(src) + "|" + cat;
+					if (s_missed.insert(key).second)
+						Log("[BodyTex] miss  part %d %s  base=%s  suffix=%s",
+							BodyPart, comp, src, cat.c_str());
+				}
 			}
 
 			ChainBodyTexture(Race, BodyPart, NPC, OutTexPath, Format, OrgTexPath);
@@ -1626,6 +1898,16 @@ using namespace EquipSuffix;
 								Log("[BodyMesh] part %d %s -> %s", BodyPart, comp, ovr.c_str());
 								return m;
 							}
+						}
+						else if (s_DebugMisses)
+						{
+							// One line per distinct asset+suffix so a missing file is
+							// visible instead of silently falling back to vanilla.
+							static std::unordered_set<std::string> s_missed;
+							std::string key = std::string(original->nifPath.m_data) + "|" + cat;
+							if (s_missed.insert(key).second)
+								Log("[BodyMesh] miss  part %d %s  base=%s  suffix=%s",
+									BodyPart, comp, original->nifPath.m_data, cat.c_str());
 						}
 					}
 				}
@@ -1728,6 +2010,16 @@ static void __stdcall SuffixHandler(ActorBodyModelData* ModelData, TESForm* Mode
 									 TESModel* Model, int BodyPart)
 {
 	if (!ModelSource || !ModelData)
+	{
+		ChainEquip(ModelData, ModelSource, Model, BodyPart);
+		return;
+	}
+
+	// Lovers (and the rest of the series) force-equips non-playable marker
+	// clothing - xLoversPkrDummyEquip and friends - to drive slot state. Those
+	// are engine plumbing, not gear: never try to suffix them.
+	const char* srcEditorID = ModelSource->GetEditorID();
+	if (LoversAvailable() && srcEditorID && !_strnicmp(srcEditorID, "xLovers", 7))
 	{
 		ChainEquip(ModelData, ModelSource, Model, BodyPart);
 		return;
@@ -2084,7 +2376,7 @@ extern "C"
 		// (RegisterListener's 2nd arg is the SENDER name, not an event mask.)
 		g_messaging->RegisterListener(g_pluginHandle, "OBSE", UnifiedMessageHandler);
 
-		EquipSuffix::Log("BlockheadEquipSuffix 1.0 loaded; hook install deferred to PostLoad.");
+		EquipSuffix::Log("BlockheadEquipSuffix 0.1-alpha loaded; hook install deferred to PostLoad.");
 		if (EquipSuffix::s_LogFile) fflush(EquipSuffix::s_LogFile);
 		return true;
 	}

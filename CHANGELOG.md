@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- **Optional third-party framework hooks** — state-aware clauses for an
+  external framework; inert unless that framework is loaded. See the
+  framework's support thread for the clause reference.
+- **`DebugMisses` setting** — set `DebugMisses=1` under `[Settings]` to log
+  body/head assets that found no matching override file (authoring aid,
+  default off).
+
 ### Fixed (verified against Blockhead source and the tes4decomp-public PDB dump)
 - **Eye overrides restored** — `+0xB8/+0xBC` are `TESModel* eyeLeft/eyeRight`,
   not race texture/tint pointers. `BSFaceGenManager::AttachEyesToHead` renders

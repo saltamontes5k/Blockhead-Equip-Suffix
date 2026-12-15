@@ -86,8 +86,8 @@ the file that matches wins.
 
 Operators: `== != < <= > >=`.
 
-`qvar:` and `gst:` compare as integers. Quest-variable names are
-case-insensitive.
+`qvar:` compares as an integer; `gst:` compares floats with an epsilon.
+Quest-variable names are case-insensitive.
 
 ### Equipment / weapon examples
 
@@ -203,6 +203,8 @@ BackWeapon SideWeapon Quiver Shield Torch Tail`.
   override).
 - **BES / BES-Keywords** — do not install alongside OG (same hooks).
 - **BlockheadEngineFixes** — compatible; recommended for facegen stability. Find it on github
+- **Other frameworks** — no known conflicts. Rules only rewrite asset paths, so
+  an integration that doesn't work is inert rather than destructive.
 
 ## Build
 
