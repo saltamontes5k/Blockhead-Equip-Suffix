@@ -25,7 +25,7 @@ Built on **Blockhead** (ShadeMe). Requires xOBSE and **Blockhead**.
 - **Suffix override engine** — one `[EquipRules]` rule set drives every asset
   type: armor/clothing/weapon meshes, body meshes/textures, head
   meshes/textures, and body EGT.
-- **Native clauses** — no OBSEKeywords, no scripts, incredible flexibility and power: `fac:`, `race:`, `class:`,
+- **Native clauses** — the rules come straight from the INI; no scripts or extra rule systems to install: `fac:`, `race:`, `class:`,
   `npc:`, `inv:`, `ws:`, `cell:`, `qst:`, `qvar:`, `gst:`, `wtr:`, `dead` / `alive`.
 - **Body/head asset overrides** — per-race and per-NPC override folders, the
   same way Blockhead's body/head overrides work, but driven by the rule

@@ -32,7 +32,7 @@
 //  BBS - Blockhead Body/Head Suffix
 //  Fork of Blockhead EquipSuffix v0.6.0
 //
-//  Keyword/state driven suffix overrides for equipment AND the
+//  State-driven suffix overrides for equipment AND the
 //  actor's own body/head mesh + texture assets, a health-gated
 //  mesh/texture line, and a break-equipment system.
 // ============================================================
@@ -2697,7 +2697,7 @@ __declspec(naked) void EquipHookStub()
 }
 
 // ============================================================
-//  OBSE keyword / messaging integration
+//  OBSE messaging integration
 // ============================================================
 
 static const OBSEInterface* g_OBSE = nullptr;

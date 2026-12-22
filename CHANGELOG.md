@@ -90,7 +90,7 @@ First release.
 - **Suffix override engine** (`[EquipRules]`) — declarative, first-match-wins
   rule set applied to equipment, weapons, and body/head assets.
 - **Native clauses**: `npc:`, `race:`, `fac:`, `class:`, `inv:`, `ws:`,
-  `cell:`, `qst:`, `qvar:`, `gst:`, `wtr:` — no OBSEKeywords, no scripts.
+  `cell:`, `qst:`, `qvar:`, `gst:`, `wtr:` — no scripts.
 - **Body/head asset overrides** — direct suffix, per-race override folder,
   per-NPC override folder, chaining through Blockhead.
 - **`[HeadOverride]`** — opt-in facegen head model/texture overrides.
