@@ -11,13 +11,22 @@ gear and bodies purely by dropping files next to the originals.
 
 Built on **Blockhead** (ShadeMe). Requires xOBSE and **Blockhead**.
 
+> ## ⚠️ THE BIG CATCH — GEAR MUST BE UNEQUIPPED AND RE-EQUIPPED
+>
+> **The game only asks for an equipment mesh when the item is equipped.**
+> **If a gear rule becomes true while the item is already worn (weather changes,
+> a skill hits its threshold, a quest advances), the model does NOT change by
+> itself. The player or NPC must take the item off and put it back on — or
+> reload the save / change cell — before the suffix is evaluated again.**
+> **This is the #1 reason a gear rule appears to do nothing.**
+
 ## Features
 
 - **Suffix override engine** — one `[EquipRules]` rule set drives every asset
   type: armor/clothing/weapon meshes, body meshes/textures, head
   meshes/textures, and body EGT.
 - **Native clauses** — no OBSEKeywords, no scripts, incredible flexibility and power: `fac:`, `race:`, `class:`,
-  `npc:`, `inv:`, `ws:`, `cell:`, `qst:`, `qvar:`, `gst:`, `wtr:`.
+  `npc:`, `inv:`, `ws:`, `cell:`, `qst:`, `qvar:`, `gst:`, `wtr:`, `dead` / `alive`.
 - **Body/head asset overrides** — per-race and per-NPC override folders, the
   same way Blockhead's body/head overrides work, but driven by the rule
   engine (any race with a `_{suffix}_` file is matched automatically).
@@ -26,6 +35,9 @@ Built on **Blockhead** (ShadeMe). Requires xOBSE and **Blockhead**.
 - **Legacy groups** — `[EquipRaceGroups]`, `[EquipNPCGroups]`,
   `[EquipFactionGroups]`, `[EquipClassGroups]`, `[EquipInvisible]` as in the
   original BES.
+- **Skill / stat groups** — `[EquipSkillGroups]`: threshold rules on any
+  ActorValue (skills, attributes, derived stats), below clause rules and above
+  legacy faction/race groups.
 - Loads **after** Blockhead so the hook chain is always set up correctly.
 
 ## Requirements
@@ -58,6 +70,19 @@ Whatever file actually exists is used; missing suffixed files fall through to
 the vanilla asset. This means a single rule can drive gear *and* body/head
 changes at once — the file's location decides what it overrides.
 
+### When rules are evaluated
+
+Evaluation is not continuous. The plugin runs when the game asks for a mesh or
+texture: on equip, a fresh 3D build (loading a save, entering a cell), or a
+body rebuild. **For gear, the player or NPC must unequip and re-equip the item
+after its condition changes** (or reload / change cell). Body and head pieces
+are checked when that body is rebuilt — for example when an NPC dies.
+
+A possible future **on-demand** mode would notice condition changes on its own
+instead of waiting for the next equip request. That would be **more intensive**
+(more work for the computer) — and mods that change items in quick succession
+would benefit from it most. It is only an idea; it is not in this build.
+
 ## The rule engine — `[EquipRules]`
 
 ```
@@ -83,6 +108,7 @@ the file that matches wins.
 | `qvar:<hexformid>:<var\|idx>:<op>:<n>` | quest script **variable** runtime value |
 | `gst:<editorID>:<op>:<n>` | numeric **Game Setting** value |
 | `wtr:<hexformid\|name>` | current weather form ID or precipitation (`none/clear/cloudy/rain/snow`) |
+| `dead` / `alive` | actor is dead / alive (per-actor; an actor ref is required) |
 
 Operators: `== != < <= > >=`.
 
@@ -143,6 +169,10 @@ orcbody=race:Orc
 brute=fac:0002347A
 ;   -> Meshes\Characters\BodyAssetOverrides\PerRace\M\Orc_brute_UpperBody.NIF
 ;   -> Meshes\Characters\BodyAssetOverrides\PerRace\M\Imperial_brute_UpperBody.NIF
+
+; Dead actor -> skeleton body parts / skull head (suffix deadcode)
+;   Author *_deadcode body meshes and (optionally) HeadAssetOverrides\deadcode_Head.*
+deadcode=dead
 ```
 
 ## Body / head asset overrides
@@ -158,7 +188,12 @@ suffix, the plugin tries, in order:
    `_{suffix}_` file is matched automatically — no per-race rules needed.
 3. **Per-NPC override folder** —
    `...\PerNPC\{Plugin}\{FormID:08X}_{suffix}_{Component}.{ext}`.
-4. Otherwise the chain passes through to Blockhead's own per-race/NPC/gender
+4. **Universal head fallback** (head components only) —
+   `Data\Meshes\Characters\HeadAssetOverrides\{suffix}_{Component}.{ext}` and the
+   matching `Data\Textures\...` path. One file serves every race and sex. It is
+   tried after the per-race/per-NPC candidates; e.g. `deadcode_Head.nif` +
+   `deadcode_Head.egt` and `deadcode_Head.dds`.
+5. Otherwise the chain passes through to Blockhead's own per-race/NPC/gender
    override system.
 
 Body components: `UpperBody`, `LowerBody`, `Hand`, `Foot`, `Tail`.
@@ -194,6 +229,63 @@ hides everything; `formid=Weapon` keeps only the weapon visible. Slot names:
 `Head Hair UpperBody LowerBody Hand Foot RightRing LeftRing Amulet Weapon
 BackWeapon SideWeapon Quiver Shield Torch Tail`.
 
+## Skill / stat groups — `[EquipSkillGroups]`
+
+A threshold layer that sits **after** `[EquipRules]` and **before** the legacy
+faction/race groups, on both the equipment and body/head asset paths. Use it
+for look changes driven by an actor's skills or stats — e.g. high Athletics or
+Strength choosing a different suffix, inspired by vanilla's skill-based NPC
+comments.
+
+```
+[EquipSkillGroups]
+<suffix>=<ActorValue>:<op>:<n>[, <ActorValue>:<op>:<n> ...]
+```
+
+- All conditions on a line are ANDed; lines are tested top-to-bottom and the
+  first match wins. Duplicate lines with the same suffix give OR behaviour.
+- `base:<ActorValue>:<op>:<n>` tests the base (unmodified) value; without
+  `base:` it tests the current actor value (buffs and damage included).
+- Names are case-insensitive; spaces, underscores and hyphens are ignored
+  (`Heavy Armor` = `heavyarmor` = `Heavy_Armor`).
+- ActorValue names include the 21 skills (`Athletics`, `Armorer`, `Blade`, ...
+  `Speechcraft`), the 8 attributes (`Strength`, `Intelligence`, `Willpower`,
+  `Agility`, `Speed`, `Endurance`, `Personality`, `Luck`) and derived stats
+  (`Health`, `Magicka`, `Fatigue`, `Encumbrance`, plus the rest of the
+  ActorValue enum).
+
+### Mod-added Actor Values (AddActorValues / MenuQue extra skills)
+
+Custom skills registered through AddActorValues have no fixed ActorValue
+index. Their *dynamic code* is the AV token's formID, so address one with
+`av:<hexcode>`:
+
+```ini
+; dynamic code read from MenuQue's GetSkillCode <AV token editorID>
+mediumarmor=av:0012ABCD:>=:50
+```
+
+Get the code from MenuQue's `GetSkillCode <AV token editorID>` command (or
+from xEdit); it is load-order dependent, so recheck it after changing load
+order. A dynamic condition only does anything while `AddActorValues.dll` is
+loaded, and the code is only passed to the engine when a form with that
+formID exists. `base:av:<hexcode>:<op>:<n>` reads the base value. A custom
+skill stored only as a TESGlobal/script variable is not an ActorValue and
+would need a different mechanism.
+
+```ini
+athletic=Athletics:>=:75        ; -> Cuirass_athletic.nif
+strong=Strength:>=:70           ; -> Cuirass_strong.nif
+bulky=Athletics:>=:60,Strength:>=:60
+basearmor=base:Armorer:>=:60
+mediumarmor=av:0012ABCD:>=:50  ; placeholder code
+```
+
+Current precedence on the equipment path: `[EquipInvisible]` →
+`[EquipNPCGroups]` → `[EquipRules]` → **`[EquipSkillGroups]`** →
+`[EquipFactionGroups]` → `[EquipRaceGroups]` → `[EquipClassGroups]`. The
+body/head path uses the same order starting at `[EquipNPCGroups]`.
+
 ## Compatibility
 
 - **Blockhead** — required; the plugin chains through Blockhead's equipment
@@ -201,7 +293,6 @@ BackWeapon SideWeapon Quiver Shield Torch Tail`.
   override for the same body/head asset, Blockhead's per-race/NPC/gender
   folders win (the plugin's suffixed path is preserved when Blockhead has no
   override).
-- **BES / BES-Keywords** — do not install alongside OG (same hooks).
 - **BlockheadEngineFixes** — compatible; recommended for facegen stability. Find it on github
 - **Other frameworks** — no known conflicts. Rules only rewrite asset paths, so
   an integration that doesn't work is inert rather than destructive.

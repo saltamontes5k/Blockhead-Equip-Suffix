@@ -3,6 +3,17 @@
 ## [Unreleased]
 
 ### Added
+- **Universal head override fallback** — `HeadAssetOverrides\{suffix}_{Component}`
+  (e.g. `deadcode_Head.nif` + `.egt` and `deadcode_Head.dds`) applies one head
+  component to every race/sex, tried after per-race/per-NPC candidates.
+- **`[EquipSkillGroups]` — skill/stat threshold layer** — actor-value
+  conditions (`Athletics:>=:75`, `Strength:>=:70`, optional `base:` prefix)
+  select a suffix by threshold. Sits after `[EquipRules]` and before the
+  legacy faction/race groups on both the equipment and body/head paths.
+  All conditions on a line are ANDed; first matching line wins; names cover
+  the 21 skills, 8 attributes and derived stats. Dynamic AddActorValues
+  codes (MenuQue extra skills) use `av:<hexformat>:<op>:<n>`; the code is
+  the AV token formID (`GetSkillCode <editorID>`), not a vanilla name.
 - **Optional third-party framework hooks** — state-aware clauses for an
   external framework; inert unless that framework is loaded. See the
   framework's support thread for the clause reference.
@@ -10,7 +21,19 @@
   body/head assets that found no matching override file (authoring aid,
   default off).
 
+### Documentation
+- Removed an obsolete compatibility note about a discontinued earlier project.
+- Added a prominent warning that equipment models are only re-evaluated when
+  the gear is unequipped and equipped again (or the scene is reloaded). The
+  same note is at the top of the shipped INI and README.
+- Added a future note about a possible on-demand evaluation mode: more
+  intensive, and most useful to mods that change items in quick succession.
+
 ### Fixed (verified against Blockhead source and the tes4decomp-public PDB dump)
+- **Queued facegen head deadcode** — head overrides needed the actor ref, but
+  `TESRace::GetFaceGenData` can run later from `QueuedHead::Run` after hook A's
+  shared `g_bodyActorRef` was overwritten by another actor. Hook A now records
+  a thread-safe NPC -> actor-ref map; `BodyActorRefFor` falls back to it.
 - **Eye overrides restored** — `+0xB8/+0xBC` are `TESModel* eyeLeft/eyeRight`,
   not race texture/tint pointers. `BSFaceGenManager::AttachEyesToHead` renders
   the eyes from these two pointers and `CreateFaceGenHead` skips parts 7/8,

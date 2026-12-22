@@ -30,7 +30,7 @@
 
 // ============================================================
 //  BBS - Blockhead Body/Head Suffix
-//  Fork of BES-Keywords (Blockhead EquipSuffix v0.6.0)
+//  Fork of Blockhead EquipSuffix v0.6.0
 //
 //  Keyword/state driven suffix overrides for equipment AND the
 //  actor's own body/head mesh + texture assets, a health-gated
@@ -259,6 +259,18 @@ static TESModel* __stdcall BBSBodyModelHandler(TESNPC* NPC, TESRace* Race, UInt3
 static TESModel* __stdcall BBSBodyEGTHandler(TESNPC* NPC, UInt32 BodyPart, TESModel* Original);
 static void __stdcall DoHeadFaceGen(TESRace* Race, TESNPC* NPC, FaceGenHeadParameters* Params);
 
+// Set by the body-model-A hook from the caller's frame (TESNPC::InitParts' apRef).
+// Read by body/head handlers, validated against the NPC before use.
+static TESObjectREFR* g_bodyActorRef = nullptr;
+
+// Hook-A context flag: set only around the body-model-A handler call. Used to
+// remember NPC -> actor ref for queued facegen head builds, which can run after
+// the shared g_bodyActorRef has been overwritten by another actor's InitNaked.
+static int g_bodyModelAHookActive = 0;
+static void* g_bodyBipedAnim = nullptr;   // InitParts arg2 (BipedAnim*), from the hook-A frame
+static std::unordered_map<TESNPC*, TESObjectREFR*> g_actorRefByNPC;
+static SRWLOCK g_actorRefByNPCLock = SRWLOCK_INIT;
+
 __declspec(naked) void BodyTextureHook()
 {
 	__asm
@@ -277,10 +289,19 @@ __declspec(naked) void BodyModelAHook()
 {
 	__asm
 	{
+		// At this point the caller is TESNPC::InitParts(apRef, apBipedAnim);
+		// apRef is the first argument at [esp + 0x40]. Stash it so body/head
+		// handlers can evaluate per-actor clauses (dead/alive, location, ...).
 		mov		eax, [esp + 0x14]
+		mov		edx, [esp + 0x40]
+		mov		dword ptr [g_bodyActorRef], edx
+		mov		edx, [esp + 0x44]
+		mov		dword ptr [g_bodyBipedAnim], edx
+		mov		dword ptr [g_bodyModelAHookActive], 1
 		push	ecx
 		push	eax
 		call	BBSBodyModelHandler
+		mov		dword ptr [g_bodyModelAHookActive], 0
 		mov		edx, 0x0047ABFF
 		jmp		edx
 	}
@@ -362,7 +383,7 @@ namespace EquipSuffix
 		{
 			enum Type { kType_NPC, kType_Race, kType_Faction, kType_Class,
 						kType_InvCount, kType_Worldspace, kType_Cell, kType_QuestStage, kType_Weather,
-						kType_GMST, kType_QuestVar, kType_Lovers };
+						kType_GMST, kType_QuestVar, kType_Lovers, kType_Dead };
 			enum Op { kOp_EQ, kOp_NE, kOp_LT, kOp_LE, kOp_GT, kOp_GE };
 			enum LoversKind { kLovers_Scene, kLovers_Role, kLovers_Pos, kLovers_Stage, kLovers_Group };
 			enum LoversRole { kLoversRole_Off = 1, kLoversRole_Def = 2 };
@@ -394,12 +415,27 @@ namespace EquipSuffix
 			std::vector<UInt32>		formIDs;
 		};
 
+		// [EquipSkillGroups] -- actor-value (skill/attribute/stat) threshold groups.
+		// Evaluated after [EquipRules] and before the legacy faction/race groups.
+		struct StatClause
+		{
+			UInt32			avCode;
+			RuleClause::Op	op;
+			SInt32			num;
+			bool			useBase;
+			StatClause() : avCode(0), op(RuleClause::kOp_EQ), num(0), useBase(false) {}
+		};
+
+		struct StatGroupEntry
+		{
+			std::string				suffix;
+			std::vector<StatClause>	clauses;
+		};
+
 		static std::vector<EquipRule>			s_Rules;
 		static std::vector<FormIdGroupEntry>	s_FactionGroups;
 		static std::vector<FormIdGroupEntry>	s_ClassGroups;
-
-		// ---- head override (facegen) ----
-		// OPT-IN: the facegen head detour applies per-NPC head model/texture
+		static std::vector<StatGroupEntry>		s_StatGroups;
 		// overrides. Disabled by default; enable with [HeadOverride] Enabled=1.
 		// Reads are bounds-hardened and wrapped in SEH so a bad entry degrades
 		// gracefully.
@@ -706,6 +742,12 @@ namespace EquipSuffix
 				}
 				return false;
 			}
+			if (type == "dead" || type == "alive")
+			{
+				out.type = RuleClause::kType_Dead;
+				out.num = (type == "dead") ? 1 : 0;
+				return true;
+			}
 			return false;
 		}
 
@@ -950,17 +992,144 @@ namespace EquipSuffix
 			if (c.formID)
 				return (w->refID & 0xFFFFFF) == (c.formID & 0xFFFFFF);
 
-			int target = -1;
-			if      (c.strParam == "none")     target = TESWeather::kType_None;
+			// precipType is ucWeatherData[0xB] - a bitmask, NOT the kType_* enum:
+			// 1 pleasant, 2 cloudy, 4 rain, 8 snow (TESWeather::IsPleasant/IsCloudy/
+			// IsRain/IsSnow in the decomp).
+			const UInt8 bits = w->precipType;
+			if      (c.strParam == "none")     return bits == 0;
 			else if (c.strParam == "pleasant" ||
-					 c.strParam == "clear")    target = TESWeather::kType_Pleasant;
-			else if (c.strParam == "cloudy")   target = TESWeather::kType_Cloudy;
+					 c.strParam == "clear")    return (bits & 1) != 0;
+			else if (c.strParam == "cloudy")   return (bits & 2) != 0;
 			else if (c.strParam == "rain" ||
-					 c.strParam == "rainy")    target = TESWeather::kType_Rainy;
+					 c.strParam == "rainy")    return (bits & 4) != 0;
 			else if (c.strParam == "snow" ||
-					 c.strParam == "snowy")    target = TESWeather::kType_Snow;
-			if (target < 0) return false;
-			return w->precipType == target;
+					 c.strParam == "snowy")    return (bits & 8) != 0;
+			return false;
+		}
+
+		// Body/head handlers only receive a TESNPC. The body-model-A hook stashes
+		// the actor reference it saw on the caller's stack (TESNPC::InitParts'
+		// apRef); accept it only if it still looks like a reference to that NPC.
+		static TESObjectREFR* ValidateBodyActorRef(TESNPC* npc, TESObjectREFR* ref)
+		{
+			if (!ref || !npc) return nullptr;
+			__try
+			{
+				if (!ref->IsActor()) return nullptr;
+				if (ref->baseForm != (TESForm*)npc) return nullptr;
+				return ref;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				return nullptr;
+			}
+		}
+
+		static void RecordBodyActorRef(TESNPC* npc, TESObjectREFR* ref)
+		{
+			if (!npc || !ref) return;
+			AcquireSRWLockExclusive(&g_actorRefByNPCLock);
+			g_actorRefByNPC[npc] = ref;
+			ReleaseSRWLockExclusive(&g_actorRefByNPCLock);
+			if (s_DebugMisses)
+			{
+				static TESNPC* s_lastRecord = nullptr;
+				if (s_lastRecord != npc)
+				{
+					s_lastRecord = npc;
+					Log("[RefMap] NPC=%08X -> ref=%08X", npc->refID, ref->refID);
+				}
+			}
+		}
+
+		static TESObjectREFR* BodyActorRefFor(TESNPC* npc)
+		{
+			if (!npc) return nullptr;
+
+			if (TESObjectREFR* ref = ValidateBodyActorRef(npc, g_bodyActorRef))
+				return ref;
+
+			// Queued facegen head tasks can run after g_bodyActorRef has moved on;
+			// fall back to the last ref recorded for this NPC by hook A.
+			TESObjectREFR* mapped = nullptr;
+			AcquireSRWLockShared(&g_actorRefByNPCLock);
+			auto it = g_actorRefByNPC.find(npc);
+			if (it != g_actorRefByNPC.end()) mapped = it->second;
+			ReleaseSRWLockShared(&g_actorRefByNPCLock);
+			return ValidateBodyActorRef(npc, mapped);
+		}
+
+		static std::string ResolveCategorySuffix(TESObjectREFR* Ref, TESNPC* NPC);
+
+		// If InitParts runs on an actor whose facegen head already exists (e.g. a
+		// post-death appearance/biped refresh), the engine leaves the old head
+		// nodes alone - InitNaked only resets the biped body parts and InitParts
+		// skips head creation when multithreaded facegen is on. For a dead actor
+		// with a head suffix, detach the stale facegen nodes and let the normal
+		// head-create path rebuild them from the deadcode-suffixed parameters.
+		static void MaybeRefreshDeadHead(TESNPC* NPC)
+		{
+			if (!s_HeadOverride || !NPC) return;
+			TESObjectREFR* ref = BodyActorRefFor(NPC);
+			if (!ref || !ref->IsActor() || !ref->IsDead(false)) return;
+			std::string cat = ResolveCategorySuffix(ref, NPC);
+			if (cat.empty()) return;
+			if (!g_bodyBipedAnim) return;
+
+			// GetFaceNodeBiped / GetFaceNodeSkinned (TESObjectREFR, 0x4DDF90/0x4DDFD0).
+			void* faceBiped = ThisStdCallRetn<void*, TESObjectREFR, void*>(0x004DDF90, ref, nullptr);
+			void* faceSkinned = ThisStdCallRetn<void*, TESObjectREFR, void*>(0x004DDFD0, ref, nullptr);
+			if (!faceBiped && !faceSkinned) return;   // fresh build: queued head handles it normally
+
+			if (s_DebugMisses)
+				Log("[Head] refresh: dead NPC=%08X cat='%s' face=%p skin=%p bipedAnim=%p",
+					NPC->refID, cat.c_str(), faceBiped, faceSkinned, g_bodyBipedAnim);
+
+			void* faces[2] = { faceBiped, faceSkinned };
+			for (int fi = 0; fi < 2; ++fi)
+			{
+				void* face = faces[fi];
+				if (!face) continue;
+				void* parent = *(void**)((char*)face + 0x1C);   // NiAVObject::m_pkParent
+				if (!parent) continue;
+				void* out = nullptr;
+				// NiNode::DetachChild(NiAVObject** out, NiAVObject* child) @ 0x70B120
+				ThisStdCallRetn<void**, char, void**, void*>(0x0070B120, (char*)parent, &out, face);
+			}
+
+			// TESNPC::ClearFaceGenNodes @ 0x405CE0 - release cached head pointers.
+			ThisStdCall(0x00405CE0, NPC);
+			// TESNPC::LinearFaceGenHeadLoad @ 0x525A70 - rebuilds via CreateHead -> GetFaceGenData.
+			ThisStdCall(0x00525A70, NPC, ref, g_bodyBipedAnim);
+
+			// LinearFaceGenHeadLoad calls CreateHead(..., abPrepareObjects=false), so
+			// no shader/texture prep is done there. Without this the new head is
+			// invisible. SexChange does the same prepare explicitly after its
+			// LinearFaceGenHeadLoad.
+			void* newBiped = ThisStdCallRetn<void*, TESObjectREFR, void*>(0x004DDF90, ref, nullptr);
+			void* newSkinned = ThisStdCallRetn<void*, TESObjectREFR, void*>(0x004DDFD0, ref, nullptr);
+			if (newBiped || newSkinned)
+			{
+				FaceGenHeadParameters* data = (FaceGenHeadParameters*)FormHeap_Allocate(sizeof(FaceGenHeadParameters));
+				if (data)
+				{
+					ThisStdCall(0x00527C90, data);                       // FaceGenHeadParameters ctor
+					ThisStdCall(0x0052CD50, NPC->race.race, NPC, data);   // TESRace::GetFaceGenData
+					if (newBiped)
+						((void (__cdecl*)(void*, void*))0x005551C0)(newBiped, data);   // PrepareHeadForShaders
+					if (newSkinned)
+						((void (__cdecl*)(void*, void*))0x005551C0)(newSkinned, data);
+					ThisStdCall(0x00526CE0, data);                       // FaceGenHeadParameters dtor
+					FormHeap_Free(data);
+				}
+			}
+
+			if (s_DebugMisses)
+			{
+				unsigned cntB = newBiped ? *(unsigned short*)((char*)newBiped + 0xB6) : 0;
+				unsigned cntS = newSkinned ? *(unsigned short*)((char*)newSkinned + 0xB6) : 0;
+				Log("[Head] post-rebuild child shapes: biped=%u skinned=%u", cntB, cntS);
+			}
 		}
 
 		static bool EvaluateClause(const RuleClause& c, TESObjectREFR* Ref, TESNPC* NPC)
@@ -1014,6 +1183,12 @@ namespace EquipSuffix
 
 			case RuleClause::kType_QuestVar:
 				return CompareNum(GetQuestVariableValue(c.formID, c.strParam, c.varIndex, c.byName), c.op, c.num);
+
+			case RuleClause::kType_Dead:
+			{
+				if (!Ref || !Ref->IsActor()) return false;
+				return Ref->IsDead(false) == (c.num != 0);
+			}
 
 			case RuleClause::kType_Lovers:
 			{
@@ -1150,6 +1325,203 @@ namespace EquipSuffix
 			return nullptr;
 		}
 
+		// ---- [EquipSkillGroups] actor-value (skill/stat) name lookup + evaluation ----
+		// Covers the Oblivion ActorValue enum: attributes, derived stats and the 21 skills.
+		// Names compare case-insensitively with spaces/underscores/hyphens ignored.
+
+		struct ActorValueNameEntry { const char* name; UInt32 code; };
+		static const ActorValueNameEntry kActorValueNames[] = {
+			{ "strength", kActorVal_Strength },
+			{ "intelligence", kActorVal_Intelligence },
+			{ "willpower", kActorVal_Willpower },
+			{ "agility", kActorVal_Agility },
+			{ "speed", kActorVal_Speed },
+			{ "endurance", kActorVal_Endurance },
+			{ "personality", kActorVal_Personality },
+			{ "luck", kActorVal_Luck },
+			{ "health", kActorVal_Health },
+			{ "magicka", kActorVal_Magicka },
+			{ "fatigue", kActorVal_Fatigue },
+			{ "encumbrance", kActorVal_Encumbrance },
+			{ "armorer", kActorVal_Armorer },
+			{ "athletics", kActorVal_Athletics },
+			{ "blade", kActorVal_Blade },
+			{ "block", kActorVal_Block },
+			{ "blunt", kActorVal_Blunt },
+			{ "handtohand", kActorVal_HandToHand },
+			{ "heavyarmor", kActorVal_HeavyArmor },
+			{ "alchemy", kActorVal_Alchemy },
+			{ "alteration", kActorVal_Alteration },
+			{ "conjuration", kActorVal_Conjuration },
+			{ "destruction", kActorVal_Destruction },
+			{ "illusion", kActorVal_Illusion },
+			{ "mysticism", kActorVal_Mysticism },
+			{ "restoration", kActorVal_Restoration },
+			{ "acrobatics", kActorVal_Acrobatics },
+			{ "lightarmor", kActorVal_LightArmor },
+			{ "marksman", kActorVal_Marksman },
+			{ "mercantile", kActorVal_Mercantile },
+			{ "security", kActorVal_Security },
+			{ "sneak", kActorVal_Sneak },
+			{ "speechcraft", kActorVal_Speechcraft },
+			{ "aggression", kActorVal_Aggression },
+			{ "confidence", kActorVal_Confidence },
+			{ "energy", kActorVal_Energy },
+			{ "responsibility", kActorVal_Responsibility },
+			{ "bounty", kActorVal_Bounty },
+			{ "fame", kActorVal_Fame },
+			{ "infamy", kActorVal_Infamy },
+			{ "magickamultiplier", kActorVal_MagickaMultiplier },
+			{ "nighteyebonus", kActorVal_NightEyeBonus },
+			{ "attackbonus", kActorVal_AttackBonus },
+			{ "defendbonus", kActorVal_DefendBonus },
+			{ "castingpenalty", kActorVal_CastingPenalty },
+			{ "blindness", kActorVal_Blindness },
+			{ "chameleon", kActorVal_Chameleon },
+			{ "invisibility", kActorVal_Invisibility },
+			{ "paralysis", kActorVal_Paralysis },
+			{ "silence", kActorVal_Silence },
+			{ "confusion", kActorVal_Confusion },
+			{ "detectitemrange", kActorVal_DetectItemRange },
+			{ "spellabsorbchance", kActorVal_SpellAbsorbChance },
+			{ "spellreflectchance", kActorVal_SpellReflectChance },
+			{ "swimspeedmultiplier", kActorVal_SwimSpeedMultiplier },
+			{ "waterbreathing", kActorVal_WaterBreathing },
+			{ "waterwalking", kActorVal_WaterWalking },
+			{ "stuntedmagicka", kActorVal_StuntedMagicka },
+			{ "detectliferange", kActorVal_DetectLifeRange },
+			{ "reflectdamage", kActorVal_ReflectDamage },
+			{ "telekinesis", kActorVal_Telekinesis },
+			{ "resistfire", kActorVal_ResistFire },
+			{ "resistfrost", kActorVal_ResistFrost },
+			{ "resistdisease", kActorVal_ResistDisease },
+			{ "resistmagic", kActorVal_ResistMagic },
+			{ "resistnormalweapons", kActorVal_ResistNormalWeapons },
+			{ "resistparalysis", kActorVal_ResistParalysis },
+			{ "resistpoison", kActorVal_ResistPoison },
+			{ "resistshock", kActorVal_ResistShock },
+			{ "vampirism", kActorVal_Vampirism },
+			{ "darkness", kActorVal_Darkness },
+			{ "resistwaterdamage", kActorVal_ResistWaterDamage },
+		};
+
+		static bool LookupActorValueCode(const std::string& text, UInt32& outCode)
+		{
+			std::string norm;
+			for (char ch : text)
+			{
+				if (ch == ' ' || ch == '\t' || ch == '_' || ch == '-') continue;
+				norm.push_back((char)tolower((unsigned char)ch));
+			}
+			for (const auto& e : kActorValueNames)
+				if (norm == e.name) { outCode = e.code; return true; }
+			return false;
+		}
+
+		static bool ParseAvCodeToken(const std::string& text, UInt32& outCode);
+
+		// Condition syntax: <ActorValue>:<op>:<n>  or  base:<ActorValue>:<op>:<n>
+		// for the actor's base (unmodified) value instead of the current one.
+		// A dynamic AddActorValues code can be used by prefixing it with 'av:'
+		// (hex formID/code, e.g. av:0012ABCD:>=:50) - see EquipSkillGroups notes.
+		static bool ParseStatClause(const std::string& text, StatClause& out)
+		{
+			std::vector<std::string> toks;
+			size_t s = 0;
+			while (true)
+			{
+				size_t c = text.find(':', s);
+				std::string t = (c == std::string::npos) ? text.substr(s) : text.substr(s, c - s);
+				Trim(t);
+				toks.push_back(t);
+				if (c == std::string::npos) break;
+				s = c + 1;
+			}
+			size_t i = 0;
+			if (toks.size() >= 1)
+			{
+				std::string p = toks[0];
+				Lowercase(p);
+				if (p == "base")
+				{
+					out.useBase = true;
+					i = 1;
+				}
+			}
+			bool isAv = false;
+			if (i < toks.size())
+			{
+				std::string p = toks[i];
+				Lowercase(p);
+				if (p == "av")
+				{
+					isAv = true;
+					i++;
+				}
+			}
+			if (toks.size() - i != 3) return false;
+			if (isAv)
+			{
+				if (!ParseAvCodeToken(toks[i], out.avCode)) return false;
+			}
+			else if (!LookupActorValueCode(toks[i], out.avCode)) return false;
+			if (!ParseOp(toks[i + 1], out.op)) return false;
+			out.num = (SInt32)strtol(toks[i + 2].c_str(), nullptr, 10);
+			return true;
+		}
+
+		static bool ParseAvCodeToken(const std::string& text, UInt32& outCode)
+		{
+			std::string t = text;
+			if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) t = t.substr(2);
+			if (t.empty() || t.size() > 8) return false;
+			for (char ch : t)
+				if (!isxdigit((unsigned char)ch)) return false;
+			outCode = (UInt32)strtoul(t.c_str(), nullptr, 16);
+			return outCode != 0;
+		}
+
+		static bool AddActorValuesLoaded()
+		{
+			static int state = -1;
+			if (state < 0) state = (GetModuleHandleA("AddActorValues.dll") != nullptr) ? 1 : 0;
+			return state != 0;
+		}
+
+		static SInt32 ReadActorValue(TESObjectREFR* Ref, UInt32 code, bool useBase)
+		{
+			if (!Ref || !Ref->IsActor()) return 0;
+			if (code >= kActorVal_OblivionMax)
+			{
+				// Dynamic AddActorValues code (also used by MenuQue extra skills).
+				// It is the AV token's formID, so require the token to exist before
+				// handing the code to the engine/AAV hook.
+				if (!AddActorValuesLoaded()) return 0;
+				if (!LookupFormByID(code)) return 0;
+			}
+			Actor* actor = OBLIVION_CAST(Ref, TESObjectREFR, Actor);
+			if (!actor) return 0;
+			if (useBase) return (SInt32)actor->GetBaseActorValue(code);
+			return actor->GetActorValue(code);
+		}
+
+		static const StatGroupEntry* FindMatchingStatGroup(TESObjectREFR* Ref)
+		{
+			if (!Ref || !Ref->IsActor()) return nullptr;
+			for (auto& g : s_StatGroups)
+			{
+				if (g.clauses.empty()) continue;
+				bool ok = true;
+				for (auto& c : g.clauses)
+				{
+					SInt32 value = ReadActorValue(Ref, c.avCode, c.useBase);
+					if (!CompareNum(value, c.op, c.num)) { ok = false; break; }
+				}
+				if (ok) return &g;
+			}
+			return nullptr;
+		}
+
 		static int GetRaceGroup(const char* raceName)
 		{
 			if (!raceName) return -1;
@@ -1218,6 +1590,10 @@ namespace EquipSuffix
 
 			const EquipRule* rule = FindMatchingRule(Ref, NPC);
 			if (rule) return rule->suffix;
+
+			// [EquipSkillGroups]: below clause rules, above legacy faction/race.
+			const StatGroupEntry* statGroup = FindMatchingStatGroup(Ref);
+			if (statGroup) return statGroup->suffix;
 
 			const char* fac = MatchLegacyFactionGroup(NPC);
 			if (fac) return fac;
@@ -1323,6 +1699,11 @@ namespace EquipSuffix
 						}
 					}
 				}
+				// Universal per-component fallback: ONE file serves every race / sex.
+				//   Characters\{Head|Body}AssetOverrides\<suffix>_<Component>.<ext>
+				// e.g. deadcode_Head.nif / deadcode_Head.dds under HeadAssetOverrides.
+				candidates.push_back("Characters\\" + std::string(GetOverrideFolderRoot(isHead)) + "\\" +
+					cat + "_" + componentName + ext);
 			}
 
 			for (auto& cand : candidates)
@@ -1350,6 +1731,7 @@ namespace EquipSuffix
 			s_Rules.clear();
 			s_FactionGroups.clear();
 			s_ClassGroups.clear();
+			s_StatGroups.clear();
 			s_HeadOverride = false;
 			FreeCachedModels();
 
@@ -1440,6 +1822,55 @@ namespace EquipSuffix
 					}
 					else
 						Log("[INI] EquipRules: skipping invalid rule '%s'", suffix.c_str());
+				}
+			}
+
+			// [EquipSkillGroups]
+			memset(buffer, 0, sizeof(buffer));
+			if (GetPrivateProfileSectionA("EquipSkillGroups", buffer, sizeof(buffer), kINIPath))
+			{
+				char* p = buffer;
+				while (*p)
+				{
+					std::string line(p); p += line.size() + 1;
+					Trim(line);
+					if (line.empty() || line[0] == ';') continue;
+
+					size_t eq = line.find('=');
+					if (eq == std::string::npos) continue;
+
+					std::string suffix = line.substr(0, eq);
+					Trim(suffix);
+					if (suffix.empty()) continue;
+
+					std::string condText = line.substr(eq + 1);
+					StatGroupEntry g;
+					g.suffix = suffix;
+
+					size_t s = 0;
+					bool bad = false;
+					while (s < condText.size())
+					{
+						size_t comma = condText.find(',', s);
+						std::string cl = (comma == std::string::npos)
+							? condText.substr(s) : condText.substr(s, comma - s);
+						s = (comma == std::string::npos) ? condText.size() : comma + 1;
+
+						Trim(cl);
+						if (cl.empty()) continue;
+
+						StatClause sc;
+						if (!ParseStatClause(cl, sc)) { bad = true; break; }
+						g.clauses.push_back(sc);
+					}
+
+					if (!bad && !g.clauses.empty())
+					{
+						s_StatGroups.push_back(g);
+						Log("[INI] EquipSkillGroups: '%s' (%zu conditions)", suffix.c_str(), g.clauses.size());
+					}
+					else
+						Log("[INI] EquipSkillGroups: skipping invalid group '%s'", suffix.c_str());
 				}
 			}
 
@@ -1654,9 +2085,9 @@ namespace EquipSuffix
 				}
 			}
 
-			Log("[INI] %zu rules, %zu faction-groups, %zu class-groups, "
+			Log("[INI] %zu rules, %zu skill-groups, %zu faction-groups, %zu class-groups, "
 				"%zu race-groups, %zu NPC-groups, %zu invisible, logging=%s",
-				s_Rules.size(), s_FactionGroups.size(), s_ClassGroups.size(),
+				s_Rules.size(), s_StatGroups.size(), s_FactionGroups.size(), s_ClassGroups.size(),
 				s_RaceGroups.size(), s_NPCGroups.size(),
 				s_InvisibleNPCs.size(), s_LogEnabled ? "ON" : "OFF");
 			Log("[INI] HeadOverride=%s", s_HeadOverride ? "ON" : "OFF");
@@ -1671,6 +2102,7 @@ namespace EquipSuffix
 			s_Rules.clear();
 			s_FactionGroups.clear();
 			s_ClassGroups.clear();
+			s_StatGroups.clear();
 			FreeCachedModels();
 
 			if (s_LogFile)
@@ -1729,10 +2161,20 @@ using namespace EquipSuffix;
 
 		static void ApplyHeadOverrides(TESRace* Race, TESNPC* NPC, FaceGenHeadParameters* Params)
 		{
-			std::string cat = ResolveCategorySuffix(nullptr, NPC);
+			TESObjectREFR* actorRef = BodyActorRefFor(NPC);
+			std::string cat = ResolveCategorySuffix(actorRef, NPC);
 			const char* catPtr = cat.empty() ? nullptr : cat.c_str();
 
-			if (!catPtr) return;
+			if (!catPtr)
+			{
+				if (s_DebugMisses)
+					Log("[Head] no suffix for NPC=%08X (actor ref %s)", NPC->refID, actorRef ? "ok" : "null");
+				return;
+			}
+
+			if (s_DebugMisses)
+				Log("[Head] apply NPC=%08X cat='%s' models=%u textures=%u",
+					NPC->refID, catPtr, (unsigned)Params->models.firstFreeEntry, (unsigned)Params->textures.firstFreeEntry);
 
 			// Bounds-harden the facegen component arrays: only touch components
 			// the game actually filled, and never beyond kFaceGenData__END.
@@ -1745,6 +2187,10 @@ using namespace EquipSuffix;
 
 			TESModel** modelData = (TESModel**)Params->models.data;
 			TESTexture** textureData = (TESTexture**)Params->textures.data;
+			bool anyChanged = false;
+
+			if (s_DebugMisses && modelCount > 0 && modelData && modelData[0] && modelData[0]->nifPath.m_data)
+				Log("[Head] base Head model path: %s", modelData[0]->nifPath.m_data);
 
 			for (UInt32 i = 0; i < modelCount; i++)
 			{
@@ -1770,6 +2216,7 @@ using namespace EquipSuffix;
 							else if (i == FaceGenHeadParameters::kFaceGenData_EyesRight)
 								Params->eyeRight = nm;
 							Log("[Head] model[%u] %s -> %s", i, comp, ovr.c_str());
+							anyChanged = true;
 						}
 					}
 				}
@@ -1797,10 +2244,14 @@ using namespace EquipSuffix;
 						{
 							textureData[i] = nt;
 							Log("[Head] texture[%u] %s -> %s", i, comp, ovr.c_str());
+							anyChanged = true;
 						}
 					}
 				}
 			}
+
+			if (s_DebugMisses && !anyChanged)
+				Log("[Head] suffix '%s' matched but no head override file found", catPtr);
 		}
 
 		// ============================================================
@@ -1845,7 +2296,7 @@ using namespace EquipSuffix;
 			}
 
 			{
-				std::string cat = ResolveCategorySuffix(nullptr, NPC);
+				std::string cat = ResolveCategorySuffix(BodyActorRefFor(NPC), NPC);
 				if (cat.empty())
 				{
 					ChainBodyTexture(Race, BodyPart, NPC, OutTexPath, Format, OrgTexPath);
@@ -1880,11 +2331,19 @@ using namespace EquipSuffix;
 			if (!NPC || !Race)
 				return ChainBodyModel(NPC, Race, Gender, BodyPart);
 
+			if (g_bodyModelAHookActive)
+			{
+				RecordBodyActorRef(NPC, g_bodyActorRef);
+				// slot order is {2,3,4,5,15}; 15 is the last InitNaked call.
+				if (BodyPart == 15)
+					MaybeRefreshDeadHead(NPC);
+			}
+
 			{
 				TESModel* original = ThisStdCallRetn<TESModel*, TESRace, UInt32, UInt32>(kBodyModelGetFn, Race, Gender, BodyPart);
 				if (original && original->nifPath.m_data && original->nifPath.m_data[0])
 				{
-					std::string cat = ResolveCategorySuffix(nullptr, NPC);
+					std::string cat = ResolveCategorySuffix(BodyActorRefFor(NPC), NPC);
 					if (!cat.empty())
 					{
 						const char* comp = (BodyPart < 16) ? kBodyComponentNames[BodyPart] : "Unknown";
@@ -1922,7 +2381,7 @@ using namespace EquipSuffix;
 				return ChainBodyEGT(NPC, BodyPart, Original);
 
 			{
-				std::string cat = ResolveCategorySuffix(nullptr, NPC);
+				std::string cat = ResolveCategorySuffix(BodyActorRefFor(NPC), NPC);
 				if (!cat.empty())
 				{
 					const char* comp = (BodyPart < 16) ? kBodyComponentNames[BodyPart] : "Unknown";
@@ -1957,6 +2416,10 @@ using namespace EquipSuffix;
 
 			if (!Race || !NPC || !Params) return;
 
+			if (s_DebugMisses)
+				Log("[Head] detour NPC=%08X race=%08X params=%p headOverride=%d",
+					NPC->refID, Race->refID, Params, s_HeadOverride ? 1 : 0);
+
 			// Head overrides are opt-in. When disabled the detour is a pure
 			// passthrough - the trampoline already ran the original facegen.
 			if (!s_HeadOverride) return;
@@ -1972,7 +2435,7 @@ using namespace EquipSuffix;
 		}
 
 // ============================================================
-//  Equipment suffix hook (retained from BES-Keywords)
+//  Equipment suffix hook
 // ============================================================
 
 static void ChainEquip(ActorBodyModelData* ModelData, TESForm* ModelSource, TESModel* Model, int BodyPart)
@@ -2125,6 +2588,21 @@ static void __stdcall SuffixHandler(ActorBodyModelData* ModelData, TESForm* Mode
 			{
 				applied = true;
 				appliedSuffix = rule->suffix;
+			}
+		}
+	}
+
+	// 4. [EquipSkillGroups] -- skill/stat threshold groups (below rules, above faction/race)
+	if (!applied)
+	{
+		const StatGroupEntry* statGroup = FindMatchingStatGroup(Ref);
+		if (statGroup)
+		{
+			Log("  Skill/stat group '%s' matched", statGroup->suffix.c_str());
+			if (TryApplyEquipSuffix(base, ext, statGroup->suffix.c_str(), "SkillGroup", Model, ModelData, ModelSource, BodyPart, appliedPath))
+			{
+				applied = true;
+				appliedSuffix = statGroup->suffix;
 			}
 		}
 	}
