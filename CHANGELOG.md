@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- **Opt-in dynamic watcher (v1)** — `[Dynamic] Enabled=1` / `IntervalMs`
+  plus a trailing `dynamic` flag on selected `[EquipRules]` lines. Only marked
+  rules are watched; v1 polls weather (player only) and optional third-party
+  framework scene state (participants in the player's current cell are
+  discovered by a throttled cell scan), then refreshes affected actors with
+  the engine's full ref-model rebuild so body parts and worn equipment
+  re-resolve without an unequip/re-equip. Default `Enabled=0`.
+- **`racegroup:<n>` rule clause** — matches any race assigned to numbered
+  `[EquipRaceGroups]` bucket `n` (e.g. `racegroup:0`).
 - **Universal head override fallback** — `HeadAssetOverrides\{suffix}_{Component}`
   (e.g. `deadcode_Head.nif` + `.egt` and `deadcode_Head.dds`) applies one head
   component to every race/sex, tried after per-race/per-NPC candidates.

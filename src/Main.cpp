@@ -271,6 +271,16 @@ static void* g_bodyBipedAnim = nullptr;   // InitParts arg2 (BipedAnim*), from t
 static std::unordered_map<TESNPC*, TESObjectREFR*> g_actorRefByNPC;
 static SRWLOCK g_actorRefByNPCLock = SRWLOCK_INIT;
 
+// Active Lovers participants observed during any per-actor lovers: clause eval.
+// Keyed by refID so each dynamic tick can re-resolve safely via LookupFormByID.
+// (The installed Lovers 1.4 main flow uses xLoversPkrQuest.arPairs and leaves
+// xLoversQuest.Offence/Deffence at zero; the marker items are still authoritative.)
+static std::unordered_set<UInt32> g_loversSeenRefs;
+
+// Set only while DynamicRefreshActor calls ReplaceRefModel; body handler logs
+// its decisions in that window so we can see whether InitNaked reached it.
+static bool g_dynRebuildActive = false;
+
 __declspec(naked) void BodyTextureHook()
 {
 	__asm
@@ -381,7 +391,7 @@ namespace EquipSuffix
 
 		struct RuleClause
 		{
-			enum Type { kType_NPC, kType_Race, kType_Faction, kType_Class,
+			enum Type { kType_NPC, kType_Race, kType_RaceGroup, kType_Faction, kType_Class,
 						kType_InvCount, kType_Worldspace, kType_Cell, kType_QuestStage, kType_Weather,
 						kType_GMST, kType_QuestVar, kType_Lovers, kType_Dead };
 			enum Op { kOp_EQ, kOp_NE, kOp_LT, kOp_LE, kOp_GT, kOp_GE };
@@ -407,6 +417,7 @@ namespace EquipSuffix
 		{
 			std::string					suffix;
 			std::vector<RuleClause>		clauses;
+			bool					isDynamic = false;   // trailing `dynamic` marker: watched in [Dynamic] mode
 		};
 
 		struct FormIdGroupEntry
@@ -446,6 +457,13 @@ namespace EquipSuffix
 		static bool		s_LogEnabled = true;
 		static bool		s_DebugMisses = false;	// [Settings] DebugMisses
 		static int		s_LogIndent = 0;
+
+		// [Dynamic] -- opt-in live watcher for rules carrying the `dynamic` marker.
+		// v1 only understands `lovers:` and `wtr:` clauses as dynamic sources.
+		static bool		s_DynamicEnabled = false;
+		static UInt32	s_DynamicIntervalMs = 250;
+		static bool		s_DynamicHasWeather = false;
+		static bool		s_DynamicHasLovers = false;
 		static int		s_LogFlushCounter = 0;
 		static char		s_IndentBuf[64] = {};
 
@@ -640,6 +658,21 @@ namespace EquipSuffix
 				Trim(out.strParam);
 				Lowercase(out.strParam);
 				return !out.strParam.empty();
+			}
+			if (type == "racegroup" || type == "racegrp")
+			{
+				// racegroup:<group number from [EquipRaceGroups]>
+				// e.g. `racegroup:0` matches every race listed under `0=...`.
+				std::string p = param();
+				Trim(p);
+				if (p.empty()) return false;
+				char* end = nullptr;
+				long groupNum = strtol(p.c_str(), &end, 10);
+				if (end == p.c_str() || *end != '\0' || groupNum < 0) return false;
+				out.type = RuleClause::kType_RaceGroup;
+				out.formID = (UInt32)groupNum;
+				out.strParam.clear();
+				return true;
 			}
 			if (type == "inv" || type == "qst")
 			{
@@ -906,27 +939,76 @@ namespace EquipSuffix
 			return 0xFFFFFFFF;
 		}
 
+		// Ref variables are declared in Script::refList (name + event-list slot);
+		// normal compiled locals live in Script::varList. The participant refs are
+		// ref-typed, so look there first, then fall back to varList.
+		static UInt32 FindRefScriptVar(Script* script, const char* name)
+		{
+			if (!script || !name) return 0xFFFFFFFF;
+			for (Script::RefListEntry* e = &script->refList; e; e = e->next)
+			{
+				if (e->var && e->var->name.m_data && e->var->name.m_data[0] &&
+					!_stricmp(e->var->name.m_data, name))
+					return e->var->varIdx;
+			}
+			return 0xFFFFFFFF;
+		}
+
 		// A ref-typed script variable stores the form ID, not a pointer
 		// (xOBSE FunctionScripts: *((UInt32*)&var->data) = form->refID), so it
 		// is resolved through the form table and is safe to dereference.
 		static TESObjectREFR* GetLoversRefVar(const char* name)
 		{
-			TESQuest* quest = GetLoversQuest();
-			if (!quest || !quest->scriptable.script) return nullptr;
+			static int s_diagLeft = 4;
+			const bool diag = s_diagLeft > 0;
+			if (diag) --s_diagLeft;
 
-			UInt32 idx = FindScriptVar(quest->scriptable.script, name);
+			TESQuest* quest = GetLoversQuest();
+			if (!quest || !quest->scriptable.script)
+			{
+				if (diag) Log("[LoversRef] '%s': no quest/script (quest=%p)", name, quest);
+				return nullptr;
+			}
+			Script* script = quest->scriptable.script;
+
+			UInt32 refIdx = FindRefScriptVar(script, name);
+			UInt32 varIdx = FindScriptVar(script, name);
+			UInt32 idx = (refIdx != 0xFFFFFFFF) ? refIdx : varIdx;
+			if (diag)
+			{
+				Log("[LoversRef] '%s': quest=%08X script=%p refListIdx=%08X varListIdx=%08X",
+					name, quest->refID, script, refIdx, varIdx);
+			}
+			if (diag && idx == 0xFFFFFFFF)
+			{
+				int n = 0;
+				for (Script::RefListEntry* e = &script->refList; e && n < 80; e = e->next, ++n)
+				{
+					if (e->var && e->var->name.m_data)
+						Log("[LoversRef]   ref '%s' idx=%u", e->var->name.m_data, e->var->varIdx);
+				}
+			}
 			if (idx == 0xFFFFFFFF) return nullptr;
 
 			ScriptEventList* el = EventListFromForm(quest);
-			if (!el) return nullptr;
+			if (!el)
+			{
+				if (diag) Log("[LoversRef] '%s': no event list", name);
+				return nullptr;
+			}
 
 			ScriptEventList::Var* v = el->GetVariable(idx);
-			if (!v) return nullptr;
+			if (!v)
+			{
+				if (diag) Log("[LoversRef] '%s': event list has no var idx=%u", name, idx);
+				return nullptr;
+			}
 
 			UInt32 formID = *((UInt32*)&v->data);
-			if (!formID) return nullptr;
-
-			TESForm* form = LookupFormByID(formID);
+			TESForm* form = formID ? LookupFormByID(formID) : nullptr;
+			if (diag)
+				Log("[LoversRef] '%s': idx=%u formID=%08X form=%p isRef=%d",
+					name, idx, formID, form, (form && form->IsReference()) ? 1 : 0);
 			if (!form || !form->IsReference()) return nullptr;
 			return (TESObjectREFR*)form;
 		}
@@ -1132,6 +1214,8 @@ namespace EquipSuffix
 			}
 		}
 
+		static int GetRaceGroup(const char* raceName);
+
 		static bool EvaluateClause(const RuleClause& c, TESObjectREFR* Ref, TESNPC* NPC)
 		{
 			switch (c.type)
@@ -1144,6 +1228,13 @@ namespace EquipSuffix
 				if (c.formID)
 					return (NPC->race.race->refID & 0xFFFFFF) == (c.formID & 0xFFFFFF);
 				return RaceNameEquals(GetRaceFullName(NPC->race.race), c.strParam.c_str());
+
+			case RuleClause::kType_RaceGroup:
+			{
+				if (!NPC || !NPC->race.race) return false;
+				const int g = GetRaceGroup(GetRaceFullName(NPC->race.race));
+				return g >= 0 && (UInt32)g == c.formID;
+			}
 
 			case RuleClause::kType_Faction:
 				return NpcInFaction(NPC, c.formID);
@@ -1206,6 +1297,11 @@ namespace EquipSuffix
 					const SInt32 stage = CountInventoryItem(Ref, kLoversStageM);
 					const bool isOff   = CountInventoryItem(Ref, kLoversOff) > 0;
 					const bool isDef   = CountInventoryItem(Ref, kLoversDef) > 0;
+
+					// Remember anyone actually in a scene so the dynamic watcher can
+					// poll participants without relying on the unused legacy quest refs.
+					if (CountInventoryItem(Ref, kLoversIdentifier) > 0)
+						g_loversSeenRefs.insert(Ref->refID);
 
 					// Author-facing readout: one line per actor per state change,
 					// so rule numbers can be read straight out of the log.
@@ -1733,6 +1829,10 @@ namespace EquipSuffix
 			s_ClassGroups.clear();
 			s_StatGroups.clear();
 			s_HeadOverride = false;
+			s_DynamicEnabled = false;
+			s_DynamicIntervalMs = 250;
+			s_DynamicHasWeather = false;
+			s_DynamicHasLovers = false;
 			FreeCachedModels();
 
 			char sbuf[256] = {};
@@ -1757,6 +1857,25 @@ namespace EquipSuffix
 				char* end = nullptr;
 				long val = strtol(sbuf, &end, 10);
 				s_HeadOverride = (end != sbuf && val != 0);
+			}
+
+			// ---- [Dynamic] ----
+			if (GetPrivateProfileStringA("Dynamic", "Enabled", "0", sbuf, sizeof(sbuf), kINIPath))
+			{
+				char* end = nullptr;
+				long val = strtol(sbuf, &end, 10);
+				s_DynamicEnabled = (end != sbuf && val != 0);
+			}
+			if (GetPrivateProfileStringA("Dynamic", "IntervalMs", "250", sbuf, sizeof(sbuf), kINIPath))
+			{
+				char* end = nullptr;
+				long val = strtol(sbuf, &end, 10);
+				if (end != sbuf)
+				{
+					if (val < 50) val = 50;
+					if (val > 5000) val = 5000;
+					s_DynamicIntervalMs = (UInt32)val;
+				}
 			}
 
 			if (s_LogEnabled)
@@ -1810,6 +1929,14 @@ namespace EquipSuffix
 						Trim(cl);
 						if (cl.empty()) continue;
 
+						// `dynamic` is a rule flag, not a clause. Only rules carrying it enter
+						// the live watcher; all other rules stay on the on-request path.
+						if (!_stricmp(cl.c_str(), "dynamic"))
+						{
+							rule.isDynamic = true;
+							continue;
+						}
+
 						RuleClause rc;
 						if (!ParseClause(cl, rc)) { bad = true; break; }
 						rule.clauses.push_back(rc);
@@ -1817,8 +1944,19 @@ namespace EquipSuffix
 
 					if (!bad && !rule.clauses.empty())
 					{
+						if (rule.isDynamic)
+						{
+							bool watched = false;
+							for (auto& rc : rule.clauses)
+							{
+								if (rc.type == RuleClause::kType_Weather) { s_DynamicHasWeather = true; watched = true; }
+								if (rc.type == RuleClause::kType_Lovers)  { s_DynamicHasLovers = true;  watched = true; }
+							}
+							if (!watched)
+								Log("[INI] EquipRules: '%s' is dynamic but has no lovers:/wtr: clause; watcher will ignore it", suffix.c_str());
+						}
 						s_Rules.push_back(rule);
-						Log("[INI] EquipRules: '%s' (%zu clauses)", suffix.c_str(), rule.clauses.size());
+						Log("[INI] EquipRules: '%s' (%zu clauses%s)", suffix.c_str(), rule.clauses.size(), rule.isDynamic ? ", dynamic" : "");
 					}
 					else
 						Log("[INI] EquipRules: skipping invalid rule '%s'", suffix.c_str());
@@ -2091,6 +2229,9 @@ namespace EquipSuffix
 				s_RaceGroups.size(), s_NPCGroups.size(),
 				s_InvisibleNPCs.size(), s_LogEnabled ? "ON" : "OFF");
 			Log("[INI] HeadOverride=%s", s_HeadOverride ? "ON" : "OFF");
+			Log("[INI] Dynamic=%s interval=%ums weatherWatch=%s loversWatch=%s",
+				s_DynamicEnabled ? "ON" : "OFF", s_DynamicIntervalMs,
+				s_DynamicHasWeather ? "yes" : "no", s_DynamicHasLovers ? "yes" : "no");
 			if (s_LogFile) fflush(s_LogFile);
 		}
 
@@ -2331,6 +2472,10 @@ using namespace EquipSuffix;
 			if (!NPC || !Race)
 				return ChainBodyModel(NPC, Race, Gender, BodyPart);
 
+			if (g_dynRebuildActive)
+				Log("[Dynamic] bodyhandler part=%d NPC=%08X Race=%08X refForNPC=%08X active=%d",
+					BodyPart, NPC->refID, Race->refID, BodyActorRefFor(NPC), g_bodyModelAHookActive);
+
 			if (g_bodyModelAHookActive)
 			{
 				RecordBodyActorRef(NPC, g_bodyActorRef);
@@ -2344,6 +2489,9 @@ using namespace EquipSuffix;
 				if (original && original->nifPath.m_data && original->nifPath.m_data[0])
 				{
 					std::string cat = ResolveCategorySuffix(BodyActorRefFor(NPC), NPC);
+					if (g_dynRebuildActive)
+						Log("[Dynamic] bodyhandler part=%d cat='%s' base=%s", BodyPart, cat.c_str(),
+							original->nifPath.m_data ? original->nifPath.m_data : "(null)");
 					if (!cat.empty())
 					{
 						const char* comp = (BodyPart < 16) ? kBodyComponentNames[BodyPart] : "Unknown";
@@ -2469,9 +2617,15 @@ static bool TryApplyEquipSuffix(const std::string& base, const std::string& ext,
 	return false;
 }
 
+static void DynamicEnsureInstalled(void);
+
 static void __stdcall SuffixHandler(ActorBodyModelData* ModelData, TESForm* ModelSource,
 									 TESModel* Model, int BodyPart)
 {
+	// First equipment resolution happens after xOBSE finished OBSE_Initialize (and
+	// installed its main-loop hook), so this is where a deferred chain can land.
+	DynamicEnsureInstalled();
+
 	if (!ModelSource || !ModelData)
 	{
 		ChainEquip(ModelData, ModelSource, Model, BodyPart);
@@ -2682,6 +2836,327 @@ static void __stdcall SuffixHandler(ActorBodyModelData* ModelData, TESForm* Mode
 }
 
 // ============================================================
+//  Dynamic mode v1 -- opt-in live watcher for marked rules
+// ============================================================
+// A rule carrying the trailing `dynamic` token is re-evaluated on a coarse
+// timer. Only the scopes its rules actually need are read:
+//   * wtr:    current weather, PLAYER ONLY (others catch up on equip/load)
+//   * lovers: the two Lovers participants' marker state
+// When a snapshot changes we re-run the normal SuffixHandler for the actor's
+// currently equipped armor/clothing, using the item's original biped model
+// path. Applying still goes through Blockhead's normal equipment path.
+//
+// The tick is chained onto xOBSE's main-loop hook: xOBSE patches 0x40F19D
+// with a jmp to its own stub; we save that target, replace the jmp with ours,
+// and our stub calls DynamicFrameTick (throttled) then jumps to xOBSE's stub.
+// No extra engine hook address is consumed.
+
+struct DynamicLoversState
+{
+	UInt32	refID;
+	SInt32	scene, off, def, pos, group, stage;
+	DynamicLoversState() : refID(0), scene(0), off(0), def(0), pos(0), group(0), stage(0) {}
+	bool operator==(const DynamicLoversState& o) const
+	{
+		return refID == o.refID && scene == o.scene && off == o.off && def == o.def &&
+			pos == o.pos && group == o.group && stage == o.stage;
+	}
+	bool operator!=(const DynamicLoversState& o) const { return !(*this == o); }
+};
+
+static constexpr UInt32 kActorGetSkinInfoFn = 0x006600D0; // Actor::GetSkinInfoByPerspective(bool)
+static constexpr UInt32 kTESNPCReplaceRefModel = 0x00526DB0; // TESNPC::ReplaceRefModel(TESObjectREFR*)
+static constexpr UInt32 kMainLoopPatchAddr   = 0x0040F19D; // xOBSE main-loop hook patch site
+static void* g_dynOldMainLoopHook = nullptr;
+static bool  g_dynHookInstalled = false;
+static bool  g_dynWeatherInit = false;
+static TESWeather* g_dynLastWeather = nullptr;
+static bool  g_dynLoversInit = false;
+static DynamicLoversState g_dynLastLovers[2];
+static bool  g_dynInTick = false;
+static DWORD g_dynLastFrameTick = 0;
+static std::unordered_map<UInt32, DynamicLoversState> g_dynSeenState;
+
+static void ReadDynamicLoversState(TESObjectREFR* ref, DynamicLoversState& out)
+{
+	out = DynamicLoversState();
+	if (!ref) return;
+	out.refID = ref->refID;
+	out.scene = CountInventoryItem(ref, kLoversIdentifier);
+	out.off   = CountInventoryItem(ref, kLoversOff);
+	out.def   = CountInventoryItem(ref, kLoversDef);
+	out.pos   = CountInventoryItem(ref, kLoversSPosM);
+	out.group = CountInventoryItem(ref, kLoversSPosGroupM);
+	out.stage = CountInventoryItem(ref, kLoversStageM);
+}
+
+// Rebuild one actor after a watched state change. TESNPC::ReplaceRefModel is
+// the engine's canonical full rebuild: InitNaked (re-resolves race body parts,
+// so knowledge of dynamic female LowerBody comes through here) -> InitWorn
+// (re-equips every worn item through our equipment hook) -> LoadBipedParts
+// (replaces the actual NiNode clones). It handles the player's two bipeds too.
+// This supersedes the old equipment-only refresh, which changed the BipedAnim
+// slot pointers without loading the new nodes.
+static void DynamicRefreshActor(TESObjectREFR* ref, const char* reason)
+{
+	if (!ref || !ref->IsActor() || !ref->baseForm || ref->baseForm->typeID != kFormType_NPC)
+		return;
+	TESNPC* npc = OBLIVION_CAST(ref->baseForm, TESForm, TESNPC);
+	if (!npc) return;
+
+	Log("[Dynamic] rebuild (%s) ref=%08X npc=%08X race=%08X", reason, ref->refID, npc->refID,
+		npc->race.race ? npc->race.race->refID : 0);
+	g_dynRebuildActive = true;
+	__try
+	{
+		ThisStdCall<void>(kTESNPCReplaceRefModel, npc, ref);
+		Log("[Dynamic] rebuild done (%s) ref=%08X", reason, ref->refID);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		Log("[Dynamic] rebuild raised exception (%s) ref=%08X", reason, ref->refID);
+	}
+	g_dynRebuildActive = false;
+}
+
+// Discover Lovers participants without waiting for an equipment event. This is
+// what lets an NPC partner be watched: walk the player's current cell object
+// list, pick actor refs whose xLoversPkrIdentifier marker count is > 0, and add
+// their refIDs to the same polling set used for the player. Throttled to 0.5 s
+// because it is a full cell walk.
+static void DynamicScanLoversCell(void)
+{
+	if (!g_thePlayer || !*g_thePlayer) return;
+	TESObjectREFR* player = *g_thePlayer;
+	TESObjectCELL* cell = player->parentCell;
+	if (!cell) return;
+
+	__try
+	{
+		for (TESObjectCELL::ObjectListEntry* e = &cell->objectList; e; e = e->next)
+		{
+			TESObjectREFR* r = e->refr;
+			if (!r || !r->baseForm || r->baseForm->typeID != kFormType_NPC) continue;
+			if (r != player && !r->niNode) continue;
+			if (CountInventoryItem(r, kLoversIdentifier) <= 0) continue;
+			if (g_loversSeenRefs.insert(r->refID).second)
+				Log("[Dynamic] lovers cell-scan found ref=%08X npc=%08X",
+					r->refID, ((TESNPC*)r->baseForm)->refID);
+		}
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		Log("[Dynamic] lovers cell-scan raised exception");
+	}
+}
+
+static void DynamicTick(void)
+{
+	if (!s_DynamicEnabled) return;
+
+	// Do not touch game state until the player is actually in a cell
+	// (main menu / mid-load). The player's niNode can legitimately be null in
+	// first person, so parentCell is the loaded check here.
+	TESObjectREFR* player = (g_thePlayer && *g_thePlayer) ? *g_thePlayer : nullptr;
+	if (!player || !player->parentCell) return;
+
+	if (s_DynamicHasWeather)
+	{
+		TESWeather* w = GetCurrentWeather();
+		if (!g_dynWeatherInit)
+		{
+			g_dynWeatherInit = true;
+			g_dynLastWeather = w;
+		}
+		else if (w != g_dynLastWeather)
+		{
+			g_dynLastWeather = w;
+			Log("[Dynamic] weather changed -> refresh player");
+			DynamicRefreshActor(player, "weather");
+		}
+	}
+
+	if (s_DynamicHasLovers && LoversAvailable())
+	{
+		TESObjectREFR* off = GetLoversRefVar("offence");
+		TESObjectREFR* def = GetLoversRefVar("deffence");
+		DynamicLoversState nowOff, nowDef;
+		ReadDynamicLoversState(off, nowOff);
+		ReadDynamicLoversState(def, nowDef);
+		if (!g_dynLoversInit)
+		{
+			g_dynLoversInit = true;
+			g_dynLastLovers[0] = nowOff;
+			g_dynLastLovers[1] = nowDef;
+			Log("[Dynamic] lovers baseline: off=%08X def=%08X",
+				off ? off->refID : 0, def ? def->refID : 0);
+		}
+		else if (nowOff != g_dynLastLovers[0] || nowDef != g_dynLastLovers[1])
+		{
+			const UInt32 oldRefID0 = g_dynLastLovers[0].refID;
+			const UInt32 oldRefID1 = g_dynLastLovers[1].refID;
+			g_dynLastLovers[0] = nowOff;
+			g_dynLastLovers[1] = nowDef;
+			Log("[Dynamic] lovers state changed -> refresh off=%08X def=%08X",
+				off ? off->refID : 0, def ? def->refID : 0);
+			if (off) DynamicRefreshActor(off, "lovers");
+			if (def && def != off) DynamicRefreshActor(def, "lovers");
+
+			// When a scene ends, the framework may clear the quest refs before
+			// our next tick. Resolve the previous participants by refID and
+			// rebuild them too so the dynamic body/gear reverts.
+			const UInt32 nowID0 = off ? off->refID : 0;
+			const UInt32 nowID1 = def ? def->refID : 0;
+			const UInt32 stale[2] = { oldRefID0, oldRefID1 };
+			for (int i = 0; i < 2; ++i)
+			{
+				if (!stale[i] || stale[i] == nowID0 || stale[i] == nowID1) continue;
+				TESForm* f = LookupFormByID(stale[i]);
+				if (f && f->IsReference())
+					DynamicRefreshActor((TESObjectREFR*)f, "lovers-idle");
+			}
+		}
+
+		// Candidate polling. Lovers 1.4's main runtime keeps the pair in
+		// xLoversPkrQuest.arPairs and leaves xLoversQuest.Offence/Deffence at
+		// zero. Per-actor marker items are authoritative, so poll every actor
+		// that a per-actor lovers: clause has seen in a scene, plus any loaded
+		// NPC in the current cell found by the marker scan.
+		static DWORD s_lastCellScan = 0;
+		DWORD scanNow = GetTickCount();
+		if (s_lastCellScan == 0 || (DWORD)(scanNow - s_lastCellScan) >= 500)
+		{
+			s_lastCellScan = scanNow;
+			DynamicScanLoversCell();
+		}
+		std::vector<UInt32> ids(g_loversSeenRefs.begin(), g_loversSeenRefs.end());
+		std::vector<UInt32> finished;
+		for (UInt32 id : ids)
+		{
+			if (!g_loversSeenRefs.count(id)) continue;
+			TESForm* f = LookupFormByID(id);
+			if (!f || !f->IsReference())
+			{
+				finished.push_back(id);
+				continue;
+			}
+			TESObjectREFR* r = (TESObjectREFR*)f;
+			DynamicLoversState now;
+			ReadDynamicLoversState(r, now);
+			auto it = g_dynSeenState.find(id);
+			if (it == g_dynSeenState.end())
+			{
+				g_dynSeenState.emplace(id, now);
+				Log("[Dynamic] lovers participant observed ref=%08X scene=%d pos=%d group=%d stage=%d",
+					id, now.scene, now.pos, now.group, now.stage);
+				if (now.scene > 0)
+					DynamicRefreshActor(r, "lovers-first");
+				else
+					finished.push_back(id);
+			}
+			else if (now != it->second)
+			{
+				const bool wasActive = it->second.scene > 0;
+				it->second = now;
+				Log("[Dynamic] lovers state changed (ref=%08X) scene=%d pos=%d group=%d stage=%d",
+					id, now.scene, now.pos, now.group, now.stage);
+				if (wasActive || now.scene > 0)
+					DynamicRefreshActor(r, "lovers");
+				if (now.scene == 0)
+					finished.push_back(id);
+			}
+		}
+		for (UInt32 id : finished)
+		{
+			g_loversSeenRefs.erase(id);
+			g_dynSeenState.erase(id);
+		}
+	}
+}
+
+static bool g_dynFrameAliveLogged = false;
+
+static void DynamicFrameTick(void)
+{
+	if (!s_DynamicEnabled || g_dynInTick) return;
+	if (!g_dynFrameAliveLogged)
+	{
+		g_dynFrameAliveLogged = true;
+		Log("[Dynamic] main-loop tick reached");
+	}
+	DWORD now = GetTickCount();
+	if (g_dynLastFrameTick != 0 && (DWORD)(now - g_dynLastFrameTick) < s_DynamicIntervalMs)
+		return;
+	g_dynLastFrameTick = now;
+	g_dynInTick = true;
+	DynamicTick();
+	g_dynInTick = false;
+}
+
+__declspec(naked) void DynamicMainLoopHookStub()
+{
+	__asm
+	{
+		pushad
+		call DynamicFrameTick
+		popad
+		jmp dword ptr [g_dynOldMainLoopHook]
+	}
+}
+
+static bool g_dynInstallFailedLogged = false;
+
+// xOBSE loads plugins (and dispatches PostLoad) from CommandTable::Init, which
+// runs BEFORE its Hook_Gameplay_Init installs the main-loop jump at 0x40F19D.
+// So PostLoad never sees an E9 there. Retry from the first equipment call and
+// from kMessage_GameInitialized; also self-heal if another plugin later
+// replaces the jump (re-read target and re-chain to it).
+static void DynamicEnsureInstalled(void)
+{
+	if (!s_DynamicEnabled || (!s_DynamicHasWeather && !s_DynamicHasLovers)) return;
+	if (g_dynInstallFailedLogged) return;
+
+	void* cur = ReadJumpTarget(kMainLoopPatchAddr);
+	if (!cur || !IsExecutableAddress((UInt32)cur))
+		return; // not initialised yet; caller retries
+
+	if (cur == (void*)DynamicMainLoopHookStub)
+	{
+		g_dynHookInstalled = true;
+		return;
+	}
+
+	g_dynOldMainLoopHook = cur;
+	if (!WriteJump(kMainLoopPatchAddr, (void*)DynamicMainLoopHookStub))
+	{
+		Log("[Dynamic] ERROR: could not chain main-loop hook at %08X (current target %08X)",
+			kMainLoopPatchAddr, (UInt32)cur);
+		g_dynInstallFailedLogged = true;
+		g_dynOldMainLoopHook = nullptr;
+		return;
+	}
+	if (!g_dynHookInstalled)
+		Log("[Dynamic] ON: interval=%ums weather=%s lovers=%s (chained main-loop target @%08X)",
+			s_DynamicIntervalMs, s_DynamicHasWeather ? "yes" : "no", s_DynamicHasLovers ? "yes" : "no", (UInt32)cur);
+	else
+		Log("[Dynamic] main-loop chain replaced/restored (previous target @%08X)", (UInt32)cur);
+	g_dynHookInstalled = true;
+}
+
+static void DynamicInstallTickHook(void)
+{
+	if (!s_DynamicEnabled) return;
+	if (!s_DynamicHasWeather && !s_DynamicHasLovers)
+	{
+		Log("[Dynamic] enabled but no dynamic rules with lovers:/wtr: clauses; watcher idle");
+		return;
+	}
+	DynamicEnsureInstalled();
+	if (!g_dynHookInstalled)
+		Log("[Dynamic] main-loop hook not present yet at PostLoad (xOBSE patches it after plugin load); will retry");
+}
+
+// ============================================================
 //  Equipment hook stub (mirrors Blockhead's)
 // ============================================================
 
@@ -2796,6 +3271,8 @@ static void InstallHooks(void)
 			Log("[Hook] ERROR: could not build head facegen trampoline at %08X", kHeadFaceGenFn);
 	}
 
+	DynamicInstallTickHook();
+
 	if (EquipSuffix::s_LogFile) fflush(EquipSuffix::s_LogFile);
 }
 
@@ -2815,6 +3292,12 @@ static void UnifiedMessageHandler(OBSEMessagingInterface::Message* msg)
 		}
 
 		InstallHooks();
+	}
+	else if (msg->type == OBSEMessagingInterface::kMessage_GameInitialized)
+	{
+		// xOBSE has finished its own hook installation by now (or a later
+		// plugin has replaced the main-loop jump; DynamicEnsure re-chains).
+		DynamicEnsureInstalled();
 	}
 }
 

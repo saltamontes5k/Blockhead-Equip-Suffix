@@ -19,6 +19,11 @@ Built on **Blockhead** (ShadeMe). Requires xOBSE and **Blockhead**.
 > itself. The player or NPC must take the item off and put it back on — or
 > reload the save / change cell — before the suffix is evaluated again.**
 > **This is the #1 reason a gear rule appears to do nothing.**
+>
+> **Exception — dynamic mode:** a rule carrying the trailing `dynamic` token
+> (v1: `wtr:` and optional framework-state rules) is re-evaluated by the
+> optional watcher. With `[Dynamic] Enabled=1`, marked gear can update without
+> the off/on dance. Unmarked rules still follow the rule above.
 
 ## Features
 
@@ -38,6 +43,12 @@ Built on **Blockhead** (ShadeMe). Requires xOBSE and **Blockhead**.
 - **Skill / stat groups** — `[EquipSkillGroups]`: threshold rules on any
   ActorValue (skills, attributes, derived stats), below clause rules and above
   legacy faction/race groups.
+- **Opt-in dynamic watcher (v1)** — mark a rule with a trailing `dynamic`
+  token and set `[Dynamic] Enabled=1`; only those rules are re-evaluated live.
+  v1 watches `wtr:` (player only) and scene state exposed by an optional
+  third-party framework (see that framework's support thread for its clause
+  reference). A state change rebuilds the affected actor's body and worn
+  equipment.
 - Loads **after** Blockhead so the hook chain is always set up correctly.
 
 ## Requirements
@@ -78,10 +89,49 @@ body rebuild. **For gear, the player or NPC must unequip and re-equip the item
 after its condition changes** (or reload / change cell). Body and head pieces
 are checked when that body is rebuilt — for example when an NPC dies.
 
-A possible future **on-demand** mode would notice condition changes on its own
-instead of waiting for the next equip request. That would be **more intensive**
-(more work for the computer) — and mods that change items in quick succession
-would benefit from it most. It is only an idea; it is not in this build.
+### Dynamic mode (v1: `wtr:` + optional framework state)
+
+Optional and **off by default**. Turn it on and mark only the rules that must
+live-update:
+
+```
+[Dynamic]
+Enabled=1
+IntervalMs=250
+```
+
+```
+[EquipRules]
+dynrain=npc:00000007,wtr:rain,dynamic
+```
+
+- Only rules carrying the trailing `dynamic` token are watched. Every other
+  rule stays on the on-request path above. `dynamic` is a rule flag, not a
+  clause, so first-match ordering is unchanged.
+- v1 watches two sources only: **weather** (`wtr:`) for the **player**, and
+  the scene state exposed by an optional third-party framework for participants
+  in its scenes (see that framework's support thread for the clause
+  reference). Other actors pick up weather changes on their next equip/load.
+- The check runs at `IntervalMs` (default 250 ms, clamped 50–5000) from
+  xOBSE's main-loop hook. It compares snapshots and only rebuilds actors whose
+  state actually changed; no per-frame scan of all actors or all rules.
+- A state change triggers the engine's full ref-model rebuild
+  (`TESNPC::ReplaceRefModel`), so body parts and worn equipment are
+  re-resolved and the new models are loaded. This is heavier than the normal
+  equip path and may briefly hitch.
+- NPC participants are discovered by a throttled (500 ms) scan of the player's
+  current cell object list: loaded NPCs carrying the framework's participant
+  marker are added to the watched set. Creatures and actors outside the cell
+  are not scanned.
+- A `dynamic` rule with no watched source clause (`wtr:` or a supported
+  framework state clause) cannot be watched in v1; it is logged and ignored
+  by the watcher.
+- This is **more intensive** than the normal on-request path: state is polled
+  on a timer and an actual change reloads the affected models. Mods that
+  change items in quick succession benefit from it most.
+- A visible test with no art: mark a rule for a worn Daedric greaves variant
+  (e.g. `greaves_dynrain.nif` beside `Armor\Daedric\m\greaves.nif`), set
+  `dynrain=npc:00000007,wtr:rain,dynamic`, then force rain (`fw 00038EF2`).
 
 ## The rule engine — `[EquipRules]`
 
@@ -99,6 +149,7 @@ the file that matches wins.
 |---|---|
 | `npc:<hexformid>` | NPC base form ID matches |
 | `race:<name\|hexfid>` | race display name (case-insensitive) or form ID |
+| `racegroup:<n>` | race is a member of `[EquipRaceGroups]` group number `n` (e.g. `racegroup:0` matches the races listed on `0=...`; test build) |
 | `fac:<hexformid>` | NPC is in the faction (form ID) |
 | `class:<hexformid>` | NPC's class matches (form ID) |
 | `inv:<hexformid>:<op>:<n>` | inventory count of the item vs `n` (gold = `Gold001`, `0000000F`) |
@@ -113,7 +164,8 @@ the file that matches wins.
 Operators: `== != < <= > >=`.
 
 `qvar:` compares as an integer; `gst:` compares floats with an epsilon.
-Quest-variable names are case-insensitive.
+Quest-variable names are case-insensitive. A trailing `dynamic` token on a rule
+is a flag for [Dynamic] mode, not a clause (see above).
 
 ### Equipment / weapon examples
 
